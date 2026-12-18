@@ -1,0 +1,22 @@
+# Linux amd64 controller. These fictional IDs and URLs contain no credentials.
+tool_profile = "linux_development"
+edit_enabled = true
+resource_url = "https://bridge.example.org/mcp"
+issuer_url = "https://bridge.example.org/realms/personal"
+introspection_url = "http://127.0.0.1:9180/realms/personal/protocol/openid-connect/token/introspect"
+introspection_client_id = "https://bridge.example.org/mcp"
+allowed_subject = "00000000-0000-4000-8000-000000000001"
+allowed_client_ids = ["gemini-personal"]
+allowed_origins = ["https://gemini.google.com", "https://bridge.example.org"]
+
+# Match the pre-provisioned systemd controller, worker and operator helper paths.
+audit_dir = "/var/lib/gcb-public-audit"
+edit_task_root = "/var/lib/gcb-p43c-projects"
+
+[delivery]
+root = "/var/lib/gcb-p51-deliveries"
+access_mode = "owner_oauth"
+# Only for a separate shared store, on a separate site:
+# preview_domain = "preview.example.net"
+max_bytes = 3221225472
+reserve_bytes = 5368709120

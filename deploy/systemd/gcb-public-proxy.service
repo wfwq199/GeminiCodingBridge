@@ -1,0 +1,25 @@
+[Unit]
+Description=Rendered GCB nginx internal proxy
+[Service]
+Type=exec
+User=gcb-proxy
+Group=gcb-proxy
+RuntimeDirectory=gcb-public-proxy
+RuntimeDirectoryMode=0700
+ExecStartPre=/usr/sbin/nginx -e stderr -c /etc/gcb-public/nginx.conf -t
+ExecStart=/usr/sbin/nginx -e stderr -c /etc/gcb-public/nginx.conf
+KillSignal=SIGQUIT
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LockPersonality=yes
+LimitCORE=0
+UMask=0077

@@ -1,0 +1,50 @@
+[Unit]
+Description=GCB isolated project execution
+StartLimitIntervalSec=0
+[Service]
+Type=exec
+DynamicUser=yes
+RemainAfterExit=yes
+Restart=no
+Slice=system.slice
+RootDirectory=/opt/gcb-p53/jail
+MountAPIVFS=yes
+BindReadOnlyPaths=/opt/gcb-p43c-runtime/tools:/bin /opt/gcb-p43c-runtime/tools:/usr/bin /opt/gcb-p43c-runtime/node:/opt/node /opt/gcb-p43c-runtime/dist-packages:/usr/lib/python3/dist-packages
+BindReadOnlyPaths=/usr/lib/python3.12 /lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu /lib64/ld-linux-x86-64.so.2:/lib64/ld-linux-x86-64.so.2
+BindReadOnlyPaths=/opt/gcb-p43c-runtime/supply:/supply /opt/gcb-p53/app/deploy/p43a/worker.py:/worker.py /opt/gcb-p53/app/deploy/p43c/terminal_worker.py:/terminal_worker.py
+BindReadOnlyPaths=/var/lib/gcb-p43a-io/input.json:/input.json /var/lib/gcb-p43a-io/cache.in:/cache.in
+BindReadOnlyPaths=/var/lib/gcb-p43c-projects/.worker-input:/attachments /opt/gcb-p53/wheels:/p53-wheels /opt/gcb-p53/app/deploy/p53/processing.lock:/p53-processing.lock
+BindPaths=/var/lib/gcb-p43a-io/cache.out:/cache.out /var/lib/gcb-p43a-io/sources.out:/sources.out /var/lib/gcb-p43a-io/artifact.out:/artifact.out
+TemporaryFileSystem=/work:size=768M,mode=1777
+WorkingDirectory=/work
+Environment=TMPDIR=/work HOME=/work PATH=/opt/node/bin:/usr/bin:/bin PIP_NO_INDEX=1 PIP_FIND_LINKS=/supply/wheels PIP_DISABLE_PIP_VERSION_CHECK=1 npm_config_offline=true
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictNamespaces=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateTmp=yes
+ReadOnlyPaths=-+/run
+InaccessiblePaths=-+/tmp -+/var/tmp -+/dev/shm -+/run/host -+/dev/mqueue
+KillMode=control-group
+TimeoutStartSec=8
+RuntimeMaxSec=180
+TimeoutStopSec=2
+TasksMax=96
+CPUQuota=100%
+MemoryMax=1G
+MemorySwapMax=0
+LimitFSIZE=320M
+LimitCORE=0
+UMask=0077
+StandardInput=null
+StandardOutput=file:/var/lib/gcb-p43a-io/stdout
+StandardError=file:/var/lib/gcb-p43a-io/stderr
+ExecStart=/usr/bin/python3 -ISBu /worker.py

@@ -1,0 +1,30 @@
+[Unit]
+Description=GCB cloud controller
+Requires=polkit.service
+After=polkit.service
+[Service]
+Type=exec
+User=gcb
+Group=gcb
+WorkingDirectory=/opt/gcb-p53/app
+LoadCredential=introspection:/etc/gcb-public/introspection
+Environment=GCB_EXTENDED_CAPACITY=1
+StateDirectory=gcb-public-audit gcb-p43c-projects gcb-p43c-runs gcb-p43c-results gcb-p51-deliveries
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/gcb-p43a-io/input.json /var/lib/gcb-p43a-io/cache.in /var/lib/gcb-p43a-io/cache.out /var/lib/gcb-p43a-io/artifact.out /var/lib/gcb-p43a-io/sources.out
+ExecStart=/opt/gcb-p53/venv/bin/python -E -s -B -m gcb --config /etc/gcb-public/cloud.toml
+TimeoutStopSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LockPersonality=yes
+LimitCORE=0
+UMask=0077
