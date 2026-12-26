@@ -8,7 +8,6 @@ from urllib.parse import urlsplit
 HOST = "controller.example.invalid"
 SITE = "https://" + HOST
 NAME = "gcb-gemini"
-ISSUER = SITE + "/realms/" + NAME
 RESOURCE = SITE + "/mcp"
 CLIENT = "gemini-personal"
 OWNER = "gcb-owner"
@@ -26,7 +25,7 @@ def new_identity():
     }
 
 
-def representation(keys, *, resource=RESOURCE, name=NAME, client=CLIENT, development=False):
+def representation(keys, *, resource=RESOURCE, name=NAME, client=CLIENT, development=False, callback=None):
     basic = {
         "protocol": "openid-connect",
         "enabled": True,
@@ -98,7 +97,7 @@ def representation(keys, *, resource=RESOURCE, name=NAME, client=CLIENT, develop
                 "standardFlowEnabled": True,
                 "fullScopeAllowed": False,
                 "attributes": {"pkce.code.challenge.method": "S256"},
-                "redirectUris": [],
+                "redirectUris": [] if callback is None else [exact_callback(callback)],
                 "defaultClientScopes": [SCOPE, *extra],
                 "optionalClientScopes": ["offline_access"],
             },

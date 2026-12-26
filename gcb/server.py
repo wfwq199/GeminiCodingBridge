@@ -50,10 +50,10 @@ class IssuerUrl(AnyHttpUrl):
     _constraints = UrlConstraints(allowed_schemes=["http", "https"], preserve_empty_path=True)
 
 
-def tool_error(code, message=None):
+def tool_error(code, message=None, **details):
     text = MESSAGES[code] if message is None else message
     return CallToolResult(content=[TextContent(type="text", text=text)],
-                          structuredContent={"code": code, "message": text}, isError=True)
+                          structuredContent={"code": code, "message": text, **details}, isError=True)
 
 
 def compact_result(value):
@@ -76,7 +76,8 @@ def _strip_titles(schema):
 
 
 class AuditedMCP(FastMCP):
-    def __init__(self, audit, tests, **settings):
+    def __init__(self, audit, tests, *, uploads=None, **settings):
+        self.uploads = uploads
         self.audit = audit
         self.tests = tests
         self.call_slots = anyio.CapacityLimiter(4)
@@ -142,6 +143,8 @@ class AuditedMCP(FastMCP):
                     "run_tests", "run_program", "test_project", "run_command", "get_run"
                 ):
                     value = await self._wait_for_run(value, arguments["wait_ms"])
+                elif arguments.get("wait_ms") and name == "get_upload_status":
+                    value = await self._wait_for_upload(value, arguments.get("cursor", 0), arguments["wait_ms"])
                 result = compact_result(value)
             outcome = "ok"
             return measured(result)
@@ -152,7 +155,7 @@ class AuditedMCP(FastMCP):
             cause = exc.__cause__ or exc
             if isinstance(cause, WorkspaceError):
                 outcome = cause.code
-                return measured(tool_error(outcome, cause.message))
+                return measured(tool_error(outcome, cause.message, **cause.details))
             if isinstance(cause, ValidationError):
                 outcome = "invalid_arguments"
                 return measured(tool_error(outcome, SCHEMA_ERROR))
@@ -179,6 +182,39 @@ class AuditedMCP(FastMCP):
         if project is not None and accepted["state"] not in ACTIVE_RUN_STATES:
             return accepted | {"wait_state": "completed"}
         run_id = accepted["run_id"]
+
+        def wait(deadline, cancelled):
+            event = self.tests.completion(run_id)
+            while not cancelled.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if event.wait(min(remaining, 0.025)):
+                    if cancelled.is_set() or time.monotonic() >= deadline:
+                        break
+                    return (self.tests.get_test_result(run_id) if project is None
+                            else self.tests.get_run(run_id, project))
+
+        return await self._bounded_wait(accepted, wait_ms, wait)
+
+    async def _wait_for_upload(self, accepted, cursor, wait_ms):
+        if accepted["state"] in ("ready", "imported"):
+            return accepted | {"wait_state": "completed"}
+
+        def wait(deadline, cancelled):
+            while (remaining := deadline - time.monotonic()) > 0:
+                final = remaining <= 0.16
+                if cancelled.wait(max(0, remaining - 0.01) if final else 0.15):
+                    break
+                result = self.uploads.status(accepted["upload_id"], cursor, ready_only=not final)
+                if result is not None:
+                    if result["state"] in ("waiting", "receiving"):
+                        result["wait_state"] = "wait_budget_elapsed"
+                    return result
+
+        return await self._bounded_wait(accepted, wait_ms, wait)
+
+    async def _bounded_wait(self, accepted, wait_ms, wait):
         elapsed = accepted | {"wait_state": "wait_budget_elapsed"}
         deadline = time.monotonic() + wait_ms / 1000
         cancelled = threading.Event()
@@ -191,18 +227,10 @@ class AuditedMCP(FastMCP):
             try:
                 if cancelled.is_set() or time.monotonic() >= deadline:
                     return elapsed
-                event = self.tests.completion(run_id)
-                while not cancelled.is_set():
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    if event.wait(min(remaining, 0.025)):
-                        if cancelled.is_set() or time.monotonic() >= deadline:
-                            break
-                        result = (self.tests.get_test_result(run_id) if project is None
-                                  else self.tests.get_run(run_id, project))
-                        return elapsed if time.monotonic() >= deadline else result | {"wait_state": "completed"}
-                return elapsed
+                result = wait(deadline, cancelled)
+                if result is None or time.monotonic() >= deadline:
+                    return elapsed
+                return {"wait_state": "completed"} | result
             finally:
                 self.wait_slots.release()
 
@@ -256,7 +284,7 @@ class IngressGuard:
         if self.deliveries is not None and scope["path"].startswith("/files/"):
             from .delivery_tools import download
             return await download(self.deliveries, self.verifier, scope, receive, send)
-        if getattr(self.deliveries, "uploads", None) and scope["path"].startswith("/upload/"):
+        if self.deliveries and self.deliveries.uploads and scope["path"].startswith("/upload/"):
             from .upload_http import serve
             return await serve(self.deliveries.uploads, scope, receive, send)
         if origins and (len(origins) != 1 or origins[0] not in self.origins):
@@ -326,12 +354,12 @@ def create_app(settings, secret, *, transport=None):
         async def clean_periodically():
             while True:
                 await anyio.sleep(3600)
-                try:
-                    await anyio.to_thread.run_sync(deliveries.clean)
-                    if getattr(deliveries, "uploads", None):
-                        await anyio.to_thread.run_sync(deliveries.uploads.clean)
-                except Exception:
-                    logging.exception("Delivery retention cleanup failed")
+                for resource in (deliveries, deliveries.uploads):
+                    if resource is not None:
+                        try:
+                            await anyio.to_thread.run_sync(resource.clean)
+                        except Exception:
+                            logging.exception("%s cleanup failed", type(resource).__name__)
 
         try:
             async with original_lifespan(app):
@@ -355,7 +383,7 @@ def create_app(settings, secret, *, transport=None):
 def _open_linux_resources(settings, startup):
     from .linux_audit import LinuxAudit
 
-    settings.validate_linux_profile()
+    settings.validate_linux_storage()
     profile = settings.tool_profile
     audit = LinuxAudit(settings.audit_dir, coding=profile in LINUX_CODING,
                        execution=profile in LINUX_EXECUTION, projects=profile in LINUX_PROJECTS)
@@ -390,6 +418,7 @@ def _open_projects(settings, startup, audit):
         audit.record(operation, "edit_intent", time.monotonic(), revision=revision)
 
     projects = Projects(settings.edit_task_root, record)
+    projects.clean_scratch()
     job = results = None
     if settings.tool_profile == "linux_development":
         from .command_results import CommandResults
@@ -495,11 +524,14 @@ def _instructions(profile, edit, tests, deliveries):
     if profile == "minimal":
         return "Check the authenticated connection."
     if profile in LINUX_PROJECTS:
-        instructions = ("Use create_project or select_project for the intended ID and revision. Selection is shared. "
+        instructions = ("Read a known project directly without selecting it. Create a new ID directly. "
+                        "For direct edits and new runs, use select_project only if needed. Selection is shared. "
+                        "Use the revision returned by create_project or select_project. "
                         "Batch edits and pin the revision. For short runs use wait_ms=1500. Only while starting or "
                         "running, use get_run with the same project, run_id and wait_ms=1500. Check revision_status.")
         if profile == "linux_development":
-            instructions += " Use run_command offline. Review and apply staged source edits before building."
+            instructions += (" Use run_command offline. If source_changes is positive, inspect source_change_preview. "
+                             "Review details as needed. Apply only verified, authorized edits to the original project.")
     elif profile in LINUX_CODING:
         instructions = ("Edit the authorized task. Reads include revision. Preview before applying patches. "
                         "Use get_changes to check your edits.")
@@ -514,6 +546,7 @@ def _instructions(profile, edit, tests, deliveries):
     else:
         return "Read the authorized workspace."
     if deliveries is not None:
+        instructions += " Select the project for a new publication if needed."
         if deliveries.policy.access_mode == "owner_oauth":
             instructions += " publish_artifact downloads require the owner's OAuth bearer token. Never share tokens."
         else:
@@ -521,10 +554,11 @@ def _instructions(profile, edit, tests, deliveries):
         if deliveries.policy.preview_domain:
             instructions += (" For static apps publish the build ZIP with preview_entry set to its HTML entry. "
                              "Return preview.url and the download URLs as separate clickable Markdown links.")
-        if getattr(deliveries, "uploads", None):
-            instructions += (" Share the clickable create_upload URL. On return (including '已上传，继续'), resume "
-                             "the original task. Check get_upload_status, then import_upload when ready. Use the "
-                             "imported revision and list_attachments worker_path. For XLSX/PDF install openpyxl "
+        if deliveries.uploads:
+            instructions += (" Create uploads by project without switching. Share the clickable URL. On return (including '已上传，继续'), resume "
+                             "the original task. If mode and targets are clear, call import_upload directly. "
+                             "Use the returned revision and any worker_path. Check status only for progress or unknown names. "
+                             "For XLSX/PDF install openpyxl "
                              "and pypdf via python3 -m pip install --no-index --require-hashes -r /p53-processing.lock.")
     return instructions
 
@@ -532,7 +566,8 @@ def _instructions(profile, edit, tests, deliveries):
 def build_mcp_app(settings, verifier, audit, ws, git, edit, tests, deliveries=None):
     instructions = _instructions(settings.tool_profile, edit, tests, deliveries)
     mcp = AuditedMCP(
-        audit, tests, name="Gemini Coding Bridge", instructions=instructions,
+        audit, tests, uploads=deliveries.uploads if deliveries else None,
+        name="Gemini Coding Bridge", instructions=instructions,
         stateless_http=True, json_response=True, max_request_body_size=MAX_REQUEST_BYTES,
         token_verifier=verifier,
         auth=AuthSettings(issuer_url=IssuerUrl(settings.issuer_url),
@@ -594,7 +629,7 @@ def build_mcp_app(settings, verifier, audit, ws, git, edit, tests, deliveries=No
         if deliveries is not None:
             from .delivery_tools import register as register_deliveries
             register_deliveries(tool, deliveries)
-            if getattr(deliveries, "uploads", None):
+            if deliveries.uploads:
                 from .upload_tools import register as register_uploads
                 register_uploads(tool, deliveries.uploads)
     elif settings.tool_profile != "minimal":

@@ -1,37 +1,41 @@
 """HTTPS intake. A durable offset is advanced only after the bytes have reached disk."""
 
+import errno
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import shutil
 import sqlite3
 import stat
-import tempfile
+import sys
 import threading
 import time
 import uuid
 import zipfile
-from contextlib import closing, contextmanager
-from pathlib import Path
+from contextlib import closing, contextmanager, nullcontext
 
 from . import capacity as cap
 from .attachments import (
     asset_text,
+    check_namespace,
     checked_file,
+    checked_zip_stream,
+    pool_link,
     raw_path,
     read_member,
     sha_file,
     unpack,
-    validate_layout,
-    zip_members,
 )
 from .errors import WorkspaceError
-from .project_tree import TreeStore
-from .projects import project_name
+from .projects import PROJECT_ID, project_name, scratch
+from .publication import SHA256
 from .task_storage import canonical_parts, sync_dir
 from .workspace import safe_text
+
+MAX_BATCH_FILES = 128
 
 
 class Uploads:
@@ -45,6 +49,7 @@ class Uploads:
         self.owner = deliveries.runs.owner
         self.key = deliveries.secret
         self.lock = threading.RLock()
+        self.receiving = False
         with self.db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS tasks (
@@ -55,7 +60,7 @@ class Uploads:
                     name TEXT NOT NULL, size INTEGER NOT NULL, sha TEXT NOT NULL, offset INTEGER NOT NULL,
                     done INTEGER NOT NULL, PRIMARY KEY(task,idx));
             """)
-        self.clean(recover=True)
+        self.clean()
 
     @contextmanager
     def db(self):
@@ -65,53 +70,120 @@ class Uploads:
             with db:
                 yield db
 
-    def clean(self, recover=False):
-        with self.lock, self.db() as db:
-            if recover:
-                candidates = list(
-                    db.execute(
-                        "SELECT DISTINCT project FROM tasks WHERE receipt IS NULL AND manifest IS NOT NULL"
-                    )
-                )
-                for (project,) in candidates:
-                    pins = self.projects.root / project / "blobs"
-                    if pins.is_dir():
-                        with self.projects.store(project, selected=False) as store:
-                            self.prune_pins(pins, store)
-                with self.projects.locked():
-                    for temp in self.projects.root.glob(".import-*"):
-                        if (temp / "project" / "blobs").is_dir():
-                            shutil.rmtree(temp)
-            self.expire_staging(db)
-            active = {
-                r[0]
-                for r in db.execute("SELECT id FROM tasks WHERE manifest IS NOT NULL AND receipt IS NULL")
-            }
-            for p in self.root.iterdir():
-                if (
-                    re.fullmatch("[0-9a-f]{32}", p.name)
-                    and p.name not in active
-                    or p.name.startswith(".unpack-")
-                ):
-                    shutil.rmtree(p)
-            # Objects are pinned by a committed project link (including archived projects).
-            for p in self.objects.iterdir():
-                if p.stat().st_nlink == 1:
-                    p.unlink()
+    def clean(self):
+        # A task can expire or finish in a different mode. Only the locked project
+        # history, including an archived project's history, owns its attachment pins.
+        root = self.projects.root
+        for entry in root.iterdir():
+            if not re.fullmatch(PROJECT_ID, entry.name):
+                continue
+            try:
+                if not ((entry / "blobs").is_dir() or (root / ".archived" / entry.name / "blobs").is_dir()):
+                    continue
+                with self.projects.upload_history(entry.name) as store:
+                    if store is not None:
+                        self.prune_pins(store.workspace.root.parent / "blobs", store)
+            except (OSError, ValueError, zipfile.BadZipFile, WorkspaceError):
+                logging.getLogger(__name__).warning("Pin cleanup deferred for %s", entry.name, exc_info=True)
 
-    def expire_staging(self, db):
-        # The upload lock excludes writes and imports. Commit before unlinking so a
-        # crash leaves only an orphan directory for the normal cleanup to remove.
-        expired = db.execute("DELETE FROM tasks WHERE expires<=? RETURNING id", (int(time.time()),)).fetchall()
-        db.commit()
-        for (task,) in expired:
-            directory = self.root / task
-            if directory.is_dir():
-                shutil.rmtree(directory)
+        with self.lock, self.db() as db:
+            self._expire(db)
+            for path in self._leftovers(db):
+                self._remove_staging(path)
+            self._pool_usage()
+
+    def _leftovers(self, db):
+        active = {r[0] for r in db.execute(
+            "SELECT id FROM tasks WHERE manifest IS NOT NULL AND receipt IS NULL"
+        )}
+        for path in self.root.iterdir():
+            if (re.fullmatch("[0-9a-f]{32}", path.name) and path.name not in active
+                    or re.fullmatch(r"\.unpack-[a-z0-9_]{8}", path.name)):
+                yield path
 
     @staticmethod
-    def prune_pins(directory, store, created=None):
-        stale = {obj.name for obj in directory.iterdir()} if created is None else set(created)
+    def _staging(path):
+        """List direct children, or account for the entry itself without following links or mounts."""
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            return {path: info}
+        if sys.platform != "linux":
+            if path.is_mount() or path.is_junction():
+                return {path: info}
+            return {p: p.lstat() for p in path.iterdir()}
+
+        from .linuxfs import open_child
+
+        parent = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            with open_child(parent, None, path.name, True) as (fd, _, _), os.scandir(fd) as entries:
+                return {path / e.name: e.stat(follow_symlinks=False) for e in entries}
+        except OSError as exc:
+            if exc.errno == errno.EXDEV:
+                return {path: info}
+            raise
+        finally:
+            os.close(parent)
+
+    def _remove_staging(self, path, items=None):
+        try:
+            files = self._staging(path)
+            limit = cap.ENTRIES if path.name.startswith(".unpack-") else MAX_BATCH_FILES
+            managed = all(stat.S_ISREG(f.st_mode) and re.fullmatch("0|[1-9][0-9]*", p.name)
+                          and int(p.name) < limit for p, f in files.items())
+            links = {(f.st_dev, f.st_ino) for f in files.values() if f.st_nlink > 1}
+            if managed and links:
+                # Only abandoned batches lack an index of object names.
+                objects = (self.objects / item["sha"] for item in items) if items else self.objects.iterdir()
+                for obj in objects:
+                    if not SHA256.fullmatch(obj.name):
+                        continue
+                    try:
+                        info = obj.lstat()
+                    except FileNotFoundError:
+                        continue
+                    links.discard((info.st_dev, info.st_ino))
+                    if not links:
+                        break
+            if not managed or links:
+                logging.getLogger(__name__).warning("Preserving unrecognized upload staging: %s", path)
+                return False
+            shutil.rmtree(path)
+            return True
+        except OSError:
+            logging.getLogger(__name__).warning("Upload staging cleanup deferred: %s", path, exc_info=True)
+            return False
+
+    def _pool_usage(self, staged=()):
+        total = 0
+        # The pool is private. Project pins (including archived ones) and
+        # staged inputs keep their own hard links until they can be retired.
+        for path in self.objects.iterdir():
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and SHA256.fullmatch(path.name):
+                try:
+                    path.unlink()
+                    continue
+                except OSError:
+                    logging.getLogger(__name__).warning("Upload object cleanup deferred: %s", path, exc_info=True)
+            if (info.st_dev, info.st_ino) not in staged:
+                total += info.st_size
+        return total
+
+    @staticmethod
+    def _expire(db):
+        # Commit first. A crash leaves a directory that _leftovers can reclaim.
+        expired = db.execute("DELETE FROM tasks WHERE expires<=? RETURNING id", (int(time.time()),)).fetchall()
+        db.commit()
+        return expired
+
+    def prune_pins(self, directory, store, created=None):
+        if created is None:
+            if not stat.S_ISDIR(directory.lstat().st_mode):
+                raise WorkspaceError("task_drift")
+            stale = {obj.name for obj in directory.iterdir()}
+        else:
+            stale = set(created)
         for revision in reversed(store.revisions):
             stale.difference_update(item["sha256"] for item in revision.get("attachments", {}).values())
             if not stale:
@@ -119,7 +191,14 @@ class Uploads:
         # Never prune from stale in-memory history after an uncertain commit.
         store._check_head()
         for name in stale:
-            (directory / name).unlink()
+            pin = directory / name
+            try:
+                if created is None and not pool_link(self.objects, name, pin.lstat()):
+                    logging.getLogger(__name__).warning("Preserving unrecognized attachment link: %s", pin)
+                    continue
+                pin.unlink()
+            except OSError:
+                logging.getLogger(__name__).warning("Attachment cleanup deferred: %s", pin, exc_info=True)
 
     def ticket(self, task):
         return hmac.digest(self.key, ("upload-v1:" + self.owner + ":" + task).encode(), "sha256").hex()
@@ -133,13 +212,12 @@ class Uploads:
         return row
 
     def create(self, project, revision, hours):
-        project_name(project)
         if revision is None:
+            project_name(project)
             with self.projects.locked():
-                if (self.projects.root / project).exists():
-                    raise WorkspaceError("project_exists")
+                self.projects.require_new_id(project)
         else:
-            with self.projects.store(project) as store:
+            with self.projects.store(project, selected=False) as store:
                 store.opened(revision)
         with self.lock, self.db() as db:
             if (
@@ -150,7 +228,8 @@ class Uploads:
             task = uuid.uuid4().hex
             expires = int(time.time()) + hours * 3600
             db.execute(
-                "INSERT INTO tasks(id,project,owner,revision,expires) VALUES(?,?,?,?,?)",
+                # Empty means never submitted. Legacy tasks have NULL until acknowledged.
+                "INSERT INTO tasks(id,project,owner,revision,expires,applied_as) VALUES(?,?,?,?,?,'')",
                 (task, project, self.owner, revision, expires),
             )
         return dict(
@@ -158,49 +237,76 @@ class Uploads:
             upload_id=task,
             expires_at=expires,
             url=f"{self.origin}/upload/{task}.{self.ticket(task)}/",
-            next="Show url as a clickable upload link. After upload call get_upload_status and import_upload.",
+            next="Show the clickable URL. After upload, call import_upload directly if mode and targets are known.",
         )
 
-    def status(self, task, cursor=0, limit=32):
+    def check_task(self, task):
+        with self.db() as db:
+            self.task(db, task)
+
+    def status(self, task, cursor=0, *, web=False, ready_only=False):
         with self.db() as db:
             db.execute("BEGIN")
             row = self.task(db, task)
+            if row["receipt"]:
+                state = "imported"
+            elif not row["manifest"]:
+                state = "waiting"
+            elif db.execute("SELECT 1 FROM files WHERE task=? AND done=0 LIMIT 1", (task,)).fetchone():
+                state = "receiving"
+            else:
+                state = "ready"
+            if ready_only and state in ("waiting", "receiving"):
+                return None
+            limit = MAX_BATCH_FILES if web else 32
             rows = db.execute(
                 "SELECT idx,name,size,sha,offset,done FROM files WHERE task=? ORDER BY idx LIMIT ? OFFSET ?",
                 (task, limit + 1, cursor),
             ).fetchall()
-            pending = db.execute("SELECT count(*) FROM files WHERE task=? AND done=0", (task,)).fetchone()[0]
-            state = (
-                "imported"
-                if row["receipt"]
-                else "waiting"
-                if not row["manifest"]
-                else "receiving"
-                if pending
-                else "ready"
-            )
-            return dict(
-                upload_id=task,
-                project=row["project"],
-                expected_revision=row["revision"],
-                state=state,
-                chunk_bytes=cap.CHUNK,
-                file_limit=cap.UPLOAD_FILE,
-                batch_limit=cap.BATCH,
-                files=[dict(r) for r in rows[:limit]],
+            result = dict(project=row["project"], state=state, chunk_bytes=cap.CHUNK,
+                          file_limit=cap.UPLOAD_FILE, batch_limit=cap.BATCH)
+            if web:
+                # An upload link grants intake only, never mapped paths or the import receipt.
+                return result | {"files": [{k: r[k] for k in ("idx", "name", "size", "offset", "done")} for r in rows]}
+            return result | dict(
+                upload_id=task, expected_revision=row["revision"], files=[dict(r) for r in rows[:limit]],
                 next_cursor=cursor + limit if len(rows) > limit else None,
-                receipt=json.loads(row["receipt"]) if row["receipt"] else None,
-                detail=row["detail"],
+                receipt=json.loads(row["receipt"]) if row["receipt"] else None, detail=row["detail"],
             )
 
     def usage(self, db):
-        pending = db.execute(
+        # Reserve declared bytes even while a file is still being received.
+        total = db.execute(
             "SELECT COALESCE(SUM(size),0) FROM files JOIN tasks ON tasks.id=files.task WHERE receipt IS NULL"
         ).fetchone()[0]
-        return pending + sum(p.stat().st_size for p in self.objects.iterdir())
+        # Only attempted imports (including legacy NULLs) can share pool inodes.
+        staged = set()
+        for task, idx in db.execute(
+            "SELECT task,idx FROM files JOIN tasks ON tasks.id=files.task "
+            "WHERE receipt IS NULL AND applied_as IS NOT '' AND done=1"
+        ):
+            try:
+                info = (self.root / task / str(idx)).lstat()
+            except FileNotFoundError:
+                continue
+            if info.st_nlink > 1:
+                staged.add((info.st_dev, info.st_ino))
+        # Count nested foreign data without authorizing its removal.
+        pending = list(self._leftovers(db))
+        while pending:
+            path = pending.pop()
+            for child, info in self._staging(path).items():
+                if child != path and stat.S_ISDIR(info.st_mode):
+                    pending.append(child)
+                    continue
+                identity = info.st_dev, info.st_ino
+                if identity not in staged:
+                    total += info.st_size
+                    staged.add(identity)
+        return total + self._pool_usage(staged)
 
     def declare(self, task, items):
-        if not isinstance(items, list) or not 1 <= len(items) <= 128:
+        if not isinstance(items, list) or not 1 <= len(items) <= MAX_BATCH_FILES:
             raise WorkspaceError("invalid_arguments")
         names = set()
         total = 0
@@ -230,15 +336,18 @@ class Uploads:
                 return
             if total > cap.BATCH:
                 raise WorkspaceError("edit_limit")
-            self.expire_staging(db)
-            # Cleanup and preallocation can take time. Recheck the requested task.
+            for (expired,) in self._expire(db):
+                path = self.root / expired
+                if os.path.lexists(path):
+                    self._remove_staging(path)
+            # A retry may own an interrupted preallocation. Release it before charging the batch.
+            directory = self.root / task
+            if os.path.lexists(directory) and not self._remove_staging(directory):
+                raise WorkspaceError("task_storage")
             self.task(db, task)
             if self.usage(db) + total > cap.ATTACHMENTS:
                 raise WorkspaceError("edit_limit")
-            cap.room(self.root, total + cap.CHUNK)
-            directory = self.root / task
-            if directory.exists():
-                shutil.rmtree(directory)
+            cap.require_free(self.root, cap.RESERVE + total + cap.CHUNK)
             directory.mkdir(mode=0o700)
             try:
                 for i, entry in enumerate(items):
@@ -254,7 +363,7 @@ class Uploads:
                 sync_dir(self.root)
                 db.execute("UPDATE tasks SET manifest=? WHERE id=?", (encoded, task))
             except BaseException:
-                shutil.rmtree(directory)
+                self._remove_staging(directory)
                 raise
 
     def check_chunk(self, db, task, idx, offset, length):
@@ -307,53 +416,82 @@ class Uploads:
                 raise WorkspaceError("upload_digest")
             db.execute("UPDATE files SET offset=?,done=? WHERE task=? AND idx=?", (end, int(done), task, idx))
 
-    def apply(self, task, mode, mapping):
+    @staticmethod
+    def _marker(task, intent):
+        return hashlib.sha256((task + intent).encode()).hexdigest()[:32]
+
+    def _confirmed_peer(self, db, row, revision, marker):
+        # Legacy tasks have no saved intent. Only a confirmed sibling can
+        # establish ownership of an otherwise unrecognized upload marker.
+        peers = db.execute(
+            "SELECT id, applied_as, receipt FROM tasks WHERE owner=? AND project=? "
+            "AND id<>? AND receipt IS NOT NULL AND expires>?",
+            (self.owner, row["project"], row["id"], int(time.time())),
+        )
+        return any(json.loads(receipt)["revision"] == revision and self._marker(other, saved) == marker
+                   for other, saved, receipt in peers)
+
+    def _recover_import(self, db, row, items, requested):
+        pending = row["applied_as"]
+        if pending == "":
+            return None
+        # The initial revision remains the user's constraint. A pending attempt
+        # records exactly where to look, even after a safe additive rebase.
+        base, intent = json.loads(pending) if pending else (row["revision"], requested)
+        expected = 0 if base is None else base + 1
+        project = row["project"]
+        with self.projects.upload_history(project) as store:
+            if store is None:
+                if base is None:
+                    return None
+                raise WorkspaceError("project_missing")
+            if expected > len(store.revisions):
+                raise WorkspaceError("task_drift")
+            history = store.workspace.root
+            if expected < len(store.revisions):
+                commit = store.revisions[expected]
+                marker = commit.get("upload_id")
+                if marker == self._marker(row["id"], intent):
+                    sync_dir(history if base is not None else history.parent.parent)
+                    mode, mapping = json.loads(intent)
+                    return intent, self._replay_receipt(row, mode, mapping, items, store, commit)
+                if pending is None and marker and not self._confirmed_peer(db, row, expected, marker):
+                    raise WorkspaceError("upload_conflict", hint="unknown_import")
+            if history.parent.parent != self.projects.root:
+                raise WorkspaceError("project_missing", hint="archived")
+            return None
+
+    def apply(self, task, mode, mapping, expected_revision=None):
         with self.lock, self.db() as db:
             row = self.task(db, task)
-            intent = json.dumps([mode, mapping], sort_keys=True)
+            requested = json.dumps([mode, mapping], sort_keys=True)
             if row["receipt"]:
-                if row["applied_as"] != intent:
-                    raise WorkspaceError("upload_conflict")
-                return json.loads(row["receipt"])
-            project, revision = row["project"], row["revision"]
+                result = json.loads(row["receipt"])
+                if row["applied_as"] != requested:
+                    raise WorkspaceError("upload_conflict", imported=result)
+                return result
             items = list(db.execute("SELECT * FROM files WHERE task=? ORDER BY idx", (task,)))
             if not items or any(not i["done"] for i in items):
                 raise WorkspaceError("upload_incomplete")
-            if mapping.keys() - {i["name"] for i in items}:
-                raise WorkspaceError("invalid_arguments")
-            # Resolve this exact intent before allocating space or unpacking a second time.
-            marker = hashlib.sha256((task + intent).encode()).hexdigest()[:32]
-            commit = None
-            history = self.projects.root / project / "history"
-            expected = 0 if revision is None else revision + 1
-            # Only that revision can contain this commit. A normal first attempt
-            # opens the store once below, with selection and revision checks.
-            if (history / TreeStore._filename(expected)).is_file():
-                with self.projects.store(project, selected=False) as store:
-                    candidate = store.revisions[expected] if expected < len(store.revisions) else None
-                    if candidate and candidate.get("upload_id") == marker:
-                        commit = candidate
-                        # A prior failure may have happened after rename but before directory sync.
-                        sync_dir(history if revision is not None else self.projects.root)
-                        managed, attached = self._replay_counts(row, mode, mapping, items, store, commit)
-            if commit:
-                result_revision = commit["revision"]
+            recovered = self._recover_import(db, row, items, requested)
+            if recovered:
+                intent, result = recovered
             else:
-                result_revision, managed, attached = self._import_files(
-                    db, row, items, mode, mapping, marker
-                )
-            result = dict(
-                project=project,
-                revision=result_revision,
-                managed_files=managed,
-                attachments=attached,
-                next="Inspect list_files and list_attachments. Read /attachments/<path> in run_command or run_program. Publish validated outputs with publish_artifact.",
-            )
+                if mapping.keys() - {i["name"] for i in items}:
+                    raise WorkspaceError("invalid_arguments")
+                if row["revision"] is None and expected_revision is not None:
+                    raise WorkspaceError("invalid_arguments", hint="new_project")
+                intent = requested
+                result = self._import_files(db, row, items, mode, mapping, intent, expected_revision)
             db.execute(
                 "UPDATE tasks SET receipt=?,applied_as=?,detail=NULL WHERE id=?",
                 (json.dumps(result), intent, task),
             )
-        self.clean()
+            db.commit()
+            # The receipt is durable. Startup and periodic cleanup retry leftovers.
+            self._remove_staging(self.root / task, items)
+        if intent != requested:
+            raise WorkspaceError("upload_conflict", imported=result)
         return result
 
     def _checked_archive(self, task, item):
@@ -361,10 +499,35 @@ class Uploads:
         checked_file(archive, item["size"], item["sha"], error="upload_digest")
         return archive
 
-    def _replay_counts(self, row, mode, mapping, items, store, commit):
+    @staticmethod
+    def _receipt(project, revision, names, attachments):
+        # Report this import only. Prefer inputs that need a worker path.
+        paths = sorted(names, key=lambda name: (name not in attachments, name))
+        files = []
+        attached = sum(name in attachments for name in paths)
+        for name in paths[:6]:
+            item = {"path": name}
+            if name in attachments:
+                item.update(worker_path="/attachments/" + name, relative=attachments[name]["relative"])
+            files.append(item)
+        omitted = len(paths) - len(files)
+        guidance = "Paths refer to this import revision, which may no longer be current."
+        if omitted:
+            guidance += " For more paths see the original manifest, mapping or ZIP."
+            if attached:
+                guidance += " list_attachments accepts this revision."
+        if not revision:
+            guidance += " The project was created. Shared selection may differ."
+        return dict(project=project, revision=revision, base_revision=revision - 1 if revision else None,
+                    managed_files=len(paths) - attached,
+                    attachments=attached, files=files, omitted=omitted,
+                    next=guidance)
+
+    def _replay_receipt(self, row, mode, mapping, items, store, commit):
         if mode == "unpack":
             archive = self._checked_archive(row["id"], items[0])
-            names = {m.filename: None for m in zip_members(archive) if not m.is_dir()}
+            with checked_zip_stream(archive) as stream, zipfile.ZipFile(stream) as z:
+                names = {m.filename: None for m in z.infolist() if not m.is_dir()}
         else:
             names = {mapping.get(i["name"], i["name"]): i for i in items}
         # The journal can outlive an interrupted receipt. Verify only this
@@ -387,10 +550,10 @@ class Uploads:
                     if declared and (sha, size) != (declared["sha"], declared["size"]):
                         raise WorkspaceError("task_drift")
             if blobs:
-                self._check_pins(self.projects.root / row["project"] / "blobs", blobs)
+                self._check_pins(store.workspace.root.parent / "blobs", blobs)
         except (OSError, WorkspaceError):
             raise WorkspaceError("task_drift") from None
-        return len(names) - len(blobs), len(blobs)
+        return self._receipt(row["project"], commit["revision"], names, commit.get("attachments", {}))
 
     def _check_pins(self, directory, blobs, *, created=None):
         """Publish and track new links in created, or verify both names read-only on replay."""
@@ -425,60 +588,79 @@ class Uploads:
             if not os.path.samestat(info, pin.lstat()):
                 raise WorkspaceError("task_drift")
 
-    def _import_files(self, db, row, items, mode, mapping, marker):
+    @staticmethod
+    def _check_additions(store, revision, head, mode, meta):
+        # Only new raw inputs may follow unrelated edits. Check both namespaces,
+        # including implicit directories. Commit validation checks the final layout.
+        current = head["revision"]
+        if mode == "raw" and revision < current:
+            original = store.revisions[revision]
+            if all(meta.keys().isdisjoint(version["files"]) and
+                   meta.keys().isdisjoint(version.get("attachments", {})) for version in (original, head)):
+                check_namespace(original["files"], original.get("attachments", {}).keys() | meta.keys())
+                return
+        raise WorkspaceError("edit_conflict", revisions=(revision, current), hint="upload_revision")
+
+    def _import_files(self, db, row, items, mode, mapping, intent, expected_revision):
         task, project, revision = row["id"], row["project"], row["revision"]
+        marker = self._marker(task, intent)
+
         pinned = self.projects.root / project / "blobs"
-        with tempfile.TemporaryDirectory(prefix=".unpack-", dir=self.root) as temp:
-            stage = Path(temp)
+        with scratch(self.root, ".unpack-") if mode == "unpack" else nullcontext() as stage:
             texts, blobs = {}, {}
             if mode == "unpack":
                 if len(items) != 1 or mapping:
                     raise WorkspaceError("invalid_arguments")
                 archive = self._checked_archive(task, items[0])
-                try:
-                    size = sum(i.file_size for i in zip_members(archive))
-                    if size > cap.BATCH or self.usage(db) + size > cap.ATTACHMENTS:
+
+                def reserve(size):
+                    if self.usage(db) + size > cap.ATTACHMENTS:
                         raise WorkspaceError("edit_limit")
-                    cap.room(self.root, size + cap.TEXT)
-                    with cap.reserve(self.root, size + cap.TEXT):
-                        texts, blobs = unpack(archive, stage)
+                    budget = size + cap.TEXT
+                    return cap.reserve(self.root, budget, minimum_free=cap.RESERVE + budget)
+
+                try:
+                    with checked_zip_stream(archive) as stream:
+                        texts, blobs = unpack(stream, stage, reserve=reserve)
                 except (ValueError, RuntimeError, zipfile.BadZipFile, WorkspaceError) as exc:
                     db.execute("UPDATE tasks SET detail=? WHERE id=?", (str(exc)[:512], task))
                     db.commit()
-                    if isinstance(exc, WorkspaceError) and exc.code == "upload_sensitive":
+                    if isinstance(exc, WorkspaceError):
                         raise
                     raise WorkspaceError("upload_archive") from exc
             else:
+                text_bytes = 0
                 for item in items:
                     path = mapping.get(item["name"], item["name"])
-                    raw_path(path)
                     if path in blobs or path in texts:
                         raise WorkspaceError("edit_conflict")
                     source = self.root / task / str(item["idx"])
                     if mode == "text":
                         canonical_parts(path, project=True)
-                        if (
-                            item["size"] > cap.FILE
-                            or sum(len(v) for v in texts.values()) + item["size"] > cap.TEXT
-                        ):
+                        text_bytes += item["size"]
+                        if item["size"] > cap.FILE or text_bytes > cap.TEXT:
                             raise WorkspaceError("edit_limit")
                         data = read_member(source, item["size"], item["sha"])
                         safe_text(data)
                         texts[path] = data
                     else:
+                        raw_path(path)
                         blobs[path] = (
                             dict(sha256=item["sha"], bytes=item["size"], relative=False),
                             source,
                         )
             meta = {k: v[0] for k, v in blobs.items()}
-            for name in list(texts):
-                parts = name.split("/")
-                for n in range(1, len(parts)):
-                    texts.setdefault("/".join(parts[:n]), None)
+            if mode == "text":
+                for name in list(texts):
+                    parts = name.split("/")
+                    for n in range(1, len(parts)):
+                        texts.setdefault("/".join(parts[:n]), None)
 
             created = set()
 
             def link_objects(directory):
+                db.execute("UPDATE tasks SET applied_as=? WHERE id=?", (json.dumps([base, intent]), task))
+                db.commit()
                 if not blobs:
                     return
                 directory.mkdir(mode=0o700, exist_ok=True)
@@ -488,14 +670,16 @@ class Uploads:
                 sync_dir(directory.parent)
 
             if revision is None:
-                validate_layout(texts, meta)
+                base = None
                 result_revision = self.projects.create(
                     project, imported=(texts, meta, marker, link_objects)
                 )["revision"]
             else:
-                with self.projects.store(project) as store:
-                    head, data = store.opened(revision)
+                with self.projects.store(project, selected=False) as store:
+                    head, data = store.opened(expected_revision)
                     attached = dict(head.get("attachments", {}))
+                    if expected_revision is None and revision != head["revision"]:
+                        self._check_additions(store, revision, head, mode, meta)
                     for name, value in texts.items():
                         # A generated parent must not turn a file or attachment into a directory.
                         if (name in data and (value is None) != (data[name] is None)
@@ -514,13 +698,14 @@ class Uploads:
                             meta[name] = dict(item, relative=True)
                     data.update(texts)
                     attached.update(meta)
-                    validate_layout(data, attached)
+                    base = head["revision"]
                     try:
-                        link_objects(pinned)
-                        commit = store.commit(data, "edit_tree", attachments=attached, upload_id=marker)
+                        commit = store.commit(data, "edit_tree", attachments=attached, upload_id=marker,
+                                              link_objects=link_objects)
                     except (OSError, WorkspaceError):
                         if created:
                             self.prune_pins(pinned, store, created)
                         raise
                     result_revision = commit["revision"]
-            return result_revision, sum(v is not None for v in texts.values()), len(meta)
+            names = [name for name, data in texts.items() if data is not None]
+            return self._receipt(project, result_revision, names + list(meta), meta)

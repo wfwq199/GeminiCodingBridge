@@ -9,30 +9,33 @@ import struct
 import sys
 import zipfile
 import zlib
+from contextlib import contextmanager, nullcontext
 from copy import copy
 
 from . import capacity as cap
 from .errors import WorkspaceError
 from .project_tree import check_layout, omit_entry
+from .publication import SHA256
 from .task_storage import canonical_parts
 from .workspace import PRIVATE_APPLICATION_DIRS, component_valid, private_component, safe_text
+
+
+def pool_link(objects, name, info):
+    return (SHA256.fullmatch(name) and stat.S_ISREG(info.st_mode)
+            and os.path.samestat(info, (objects / name).lstat()))
 
 
 def raw_path(name):
     if not isinstance(name, str) or len(name) > cap.MAX_PATH_LENGTH:
         raise WorkspaceError("path_denied")
     parts = name.split("/")
-    if len(parts) > 16 or not all(
-        component_valid(p) and len(p.encode("utf8")) <= 255 and p not in (".", "..") for p in parts
-    ):
+    if len(parts) > 16 or not all(component_valid(p) and len(p.encode("utf8")) <= 255 for p in parts):
         raise WorkspaceError("path_denied")
     return parts
 
 
-def validate_layout(files, attachments, *, parse_path=raw_path):
-    if not isinstance(attachments, dict) or len(attachments) + len(files) > cap.ENTRIES:
-        raise WorkspaceError("edit_limit")
-    total = 0
+def check_namespace(files, attachments, *, parse_path=raw_path):
+    """Check names, including implicit directories, independently of storage quotas."""
     kinds = {}
 
     def add(path, directory):
@@ -45,10 +48,22 @@ def validate_layout(files, attachments, *, parse_path=raw_path):
 
     for path, value in files.items():
         add(path, value is None)
+    for name in attachments:
+        if name in files:
+            raise WorkspaceError("edit_conflict")
+        add(name, False)
+    return len(kinds)
+
+
+def validate_layout(files, attachments, *, parse_path=raw_path, report_blockers=False):
+    if not isinstance(attachments, dict) or len(attachments) + len(files) > cap.ENTRIES:
+        raise WorkspaceError("edit_limit")
+    entries = check_namespace(files, attachments, parse_path=parse_path)
+    total = 0
+    blocked = []
     for name, item in attachments.items():
         if (
-            name in files
-            or not isinstance(item, dict)
+            not isinstance(item, dict)
             or set(item) != {"sha256", "bytes", "relative"}
             or not isinstance(item["sha256"], str)
             or not re.fullmatch("[0-9a-f]{64}", item["sha256"])
@@ -58,10 +73,12 @@ def validate_layout(files, attachments, *, parse_path=raw_path):
         ):
             raise WorkspaceError("edit_conflict")
         if item["relative"] and "/" in name and files.get(name.rsplit("/", 1)[0], False) is not None:
-            raise WorkspaceError("edit_conflict", hint="asset_parent")
-        add(name, False)
+            blocked.append(name)
         total += item["bytes"]
-    if total > cap.PROJECT_ATTACHMENTS or len(kinds) > cap.ENTRIES:
+    if blocked:
+        # Never disclose names read from an unverified journal or upload.
+        raise WorkspaceError("edit_conflict", hint="asset_parent", blocked_assets=blocked if report_blockers else None)
+    if total > cap.PROJECT_ATTACHMENTS or entries > cap.ENTRIES:
         raise WorkspaceError("edit_limit")
 
 
@@ -80,10 +97,11 @@ def checked_file(path, size, sha, *, error="task_drift"):
     raise WorkspaceError(error)
 
 
-def zip_members(path):
+@contextmanager
+def checked_zip_stream(path):
     # Bound metadata allocation before ZipFile builds its in-memory index.
-    size = path.stat().st_size
     with path.open("rb") as f:
+        size = os.fstat(f.fileno()).st_size
         f.seek(max(0, size - 65557))
         tail = f.read()
         end = tail.rfind(b"PK\x05\x06")
@@ -108,8 +126,7 @@ def zip_members(path):
             f.seek(sum(struct.unpack_from("<3H", header, 28)), 1)
         if f.tell() != start + length:
             raise ValueError("Invalid ZIP entry count")
-    with zipfile.ZipFile(path) as z:
-        return z.infolist()
+        yield f
 
 
 def copy_member(archive, item, out=None):
@@ -159,50 +176,52 @@ def asset_text(name, source, size, sha=None):
     return data
 
 
-def unpack(source, stage):
+def unpack(source, stage, *, reserve=nullcontext):
     """Preserve ordinary bytes exactly. Reject the entire archive on unsafe names or unsupported types."""
     files, blobs, seen = {}, {}, set()
     with zipfile.ZipFile(source) as z:
         items = z.infolist()
-        if len(items) > cap.ENTRIES or sum(i.file_size for i in items) > cap.BATCH:
+        size = sum(item.file_size for item in items)
+        if len(items) > cap.ENTRIES or size > cap.BATCH:
             raise WorkspaceError("edit_limit")
-        text_bytes = 0
-        for i, item in enumerate(items):
-            directory = item.is_dir()
-            name = item.filename.removesuffix("/")
-            parts = raw_path(name)
-            kind = stat.S_IFMT(item.external_attr >> 16)
-            if (
-                item.orig_filename != item.filename
-                or name.casefold() in seen
-                or item.flag_bits & 1
-                or kind not in (0, stat.S_IFDIR if directory else stat.S_IFREG)
-                or directory
-                and item.file_size
-                or any(omit_entry(p) for p in parts)
-            ):
-                raise ValueError(f"Unsupported ZIP member: {name!r}")
-            seen.add(name.casefold())
-            for end in range(1, len(parts) + int(directory)):
-                parent = "/".join(parts[:end])
-                canonical_parts(parent, file=False, project=True)
-                if files.setdefault(parent, None) is not None or parent in blobs:
-                    raise ValueError(f"Conflicting ZIP directory: {parent!r}")
-            if directory:
-                copy_member(z, item)
-                continue
-            if name in files or item.file_size > cap.UPLOAD_FILE:
-                raise ValueError(f"Conflicting or oversized ZIP member: {name!r}")
-            dest = stage / str(i)
-            with dest.open("xb") as out:
-                copy_member(z, item, out)
-            data = asset_text(name, dest, item.file_size)
-            if data is not None and text_bytes + item.file_size <= cap.TEXT:
-                files[name] = data
-                text_bytes += len(data)
-                dest.unlink()
-                continue
-            blobs[name] = (dict(bytes=item.file_size, sha256=sha_file(dest), relative=True), dest)
+        with reserve(size):
+            text_bytes = 0
+            for i, item in enumerate(items):
+                directory = item.is_dir()
+                name = item.filename.removesuffix("/")
+                parts = raw_path(name)
+                kind = stat.S_IFMT(item.external_attr >> 16)
+                if (
+                    item.orig_filename != item.filename
+                    or name.casefold() in seen
+                    or item.flag_bits & 1
+                    or kind not in (0, stat.S_IFDIR if directory else stat.S_IFREG)
+                    or directory
+                    and item.file_size
+                    or any(omit_entry(p) for p in parts)
+                ):
+                    raise ValueError(f"Unsupported ZIP member: {name!r}")
+                seen.add(name.casefold())
+                for end in range(1, len(parts) + int(directory)):
+                    parent = "/".join(parts[:end])
+                    canonical_parts(parent, file=False, project=True)
+                    if files.setdefault(parent, None) is not None or parent in blobs:
+                        raise ValueError(f"Conflicting ZIP directory: {parent!r}")
+                if directory:
+                    copy_member(z, item)
+                    continue
+                if name in files or item.file_size > cap.UPLOAD_FILE:
+                    raise ValueError(f"Conflicting or oversized ZIP member: {name!r}")
+                dest = stage / str(i)
+                with dest.open("xb") as out:
+                    copy_member(z, item, out)
+                data = asset_text(name, dest, item.file_size)
+                if data is not None and text_bytes + item.file_size <= cap.TEXT:
+                    files[name] = data
+                    text_bytes += len(data)
+                    dest.unlink()
+                    continue
+                blobs[name] = (dict(bytes=item.file_size, sha256=sha_file(dest), relative=True), dest)
     check_layout(files)
     validate_layout(files, {k: v[0] for k, v in blobs.items()})
     return files, blobs

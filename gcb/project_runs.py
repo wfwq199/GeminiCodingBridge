@@ -10,10 +10,10 @@ from concurrent.futures import ThreadPoolExecutor
 from . import capacity
 from .attachments import clear_worker_view, worker_view
 from .config import ACTIVE_RUN_STATES, EXECUTION_RUN_ROOT as STATE
-from .errors import WorkspaceError
+from .errors import MESSAGES, WorkspaceError
 from .projects import revision_digest
 from .linux_job import LinuxJob
-from .run_binding import revision_status, snapshot_digest
+from .run_binding import public_receipt, revision_status, snapshot_digest
 from .task_storage import digest, encode_record
 
 HISTORY = 24
@@ -45,19 +45,22 @@ class ProjectRuns:
         try:
             fcntl.flock(self.lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.job.startup_stop()
+            if results is not None:
+                results.clean_scratch()
             if self.inputs is not None:
                 clear_worker_view(self.inputs)
             self.job.check_isolation(self.inputs)
             history = self.state / "history.json"
-            self.rows = json.loads(history.read_bytes()) if history.exists() else []
+            try:
+                self.rows = json.loads(history.read_bytes())
+            except FileNotFoundError:
+                self.rows = []
             for row in self.rows:
                 if row["state"] in ACTIVE_RUN_STATES:
                     row.update(state="interrupted", finished_at=time.time())
                     if results is not None and row["action"] == "run_command":
                         try:
-                            manifest = results.manifest(row["project"], row["run_id"])
-                            if manifest["owner"] == row["owner"]:
-                                row.update(manifest["receipt"])
+                            row.update(results.manifest(row["project"], row["run_id"], row["owner"])["receipt"])
                         except WorkspaceError:
                             row["capture_state"] = "unavailable"
             self.save()
@@ -148,11 +151,7 @@ class ProjectRuns:
             if self.projects is None:
                 return self.get_run(run_id)
             # This first receipt describes acceptance. A later get_run checks the live head.
-            return self._receipt(row) | revision_status(row["revision"], head["revision"])
-
-    @staticmethod
-    def _receipt(row):
-        return {k: v for k, v in row.items() if k not in ("owner", "key", "request")}
+            return public_receipt(row) | revision_status(row["revision"], head["revision"])
 
     def _clear(self):
         if self.inputs is not None:
@@ -180,36 +179,45 @@ class ProjectRuns:
                 self.job.stop()
             except Exception:
                 stopped = False
-                with self.lock:
-                    self.closed = True
                 outcome["error"] = "worker_cleanup_failed"
         with self.lock:
+            row.update(outcome, finished_at=time.time())
+            # Failures here must reach the caller because the executor's Future is never read.
             try:
-                if stopped:
-                    self._clear()
-                row.update(outcome, finished_at=time.time())
                 self.save()
             except Exception:
-                row.update(state="error", error="receipt_or_cleanup_failed")
+                logging.exception("Final run history not saved for %s", row["run_id"])
                 self.closed = True
-            finally:
-                self.active = None
-                self.finished.set()
+                if "error" in outcome:
+                    row["execution_error"] = outcome["error"]
+                row.update(state="error", error="run_history_unavailable", execution_state=outcome["state"],
+                           next=MESSAGES["run_history_unavailable"])
+            if stopped:
+                try:
+                    self._clear()
+                except Exception:
+                    logging.exception("Stopped worker slot not cleared for %s", row["run_id"])
+                    self.closed = True
+                    row["cleanup_warning"] = "Worker stopped. Slot cleanup failed. New runs disabled until service recovery."
+            else:
+                self.closed = True
+            self.active = None
+            self.finished.set()
 
-    def get_run(self, run_id, project=None):
+    def receipt(self, run_id, project=None):
         with self.lock:
             try:
-                row = self._receipt(self.row(run_id, project))
+                return public_receipt(self.row(run_id, project))
             except WorkspaceError:
                 if self.results is None or project is None:
                     raise
-                try:
-                    manifest = self.results.manifest(project, run_id)
-                except WorkspaceError:
-                    raise WorkspaceError("run_missing") from None
-                if manifest["owner"] != self.owner:
-                    raise WorkspaceError("run_missing")
-                row = manifest["receipt"]
+        try:
+            return self.results.manifest(project, run_id, self.owner)["receipt"]
+        except WorkspaceError:
+            raise WorkspaceError("run_missing") from None
+
+    def get_run(self, run_id, project=None):
+        row = self.receipt(run_id, project)
         try:
             current = (self.projects.revision(row["project"]) if self.projects is not None
                        else self.edit.get_workspace_info()["revision"])

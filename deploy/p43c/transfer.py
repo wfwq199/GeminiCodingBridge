@@ -140,17 +140,6 @@ def archived_catalog(catalog):
     return ArchiveView()
 
 
-def export_source(catalog, project, revision):
-    from gcb.errors import WorkspaceError
-
-    try:
-        return catalog.export(project, revision, selected=False)
-    except WorkspaceError as exc:
-        if exc.code != "project_missing":
-            raise
-    return archived_catalog(catalog).export(project, revision, selected=False)
-
-
 def result_action(parts, result_root, sink=None):
     import fcntl
     from gcb.linuxfs import check_task_parent

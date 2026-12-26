@@ -113,8 +113,11 @@ def cache_link(root, path, link):
         raise ValueError("Unsupported dependency symlink")
     # All links are installed after all regular files, and each must directly
     # resolve to a real installed file under node_modules.
-    target = (path.parent / link).resolve(strict=True)
-    if not target.is_relative_to(root / "node_modules") or not target.is_file():
+    try:
+        target = (path.parent / link).resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise ValueError("Missing npm executable target") from exc
+    if not target.is_relative_to(root / "node_modules") or not stat.S_ISREG(target.stat().st_mode):
         raise ValueError("Invalid npm executable symlink")
 
 
@@ -280,7 +283,16 @@ def run_command(root, target, *, bridge=Path("/"), supply=Path("/supply"), relat
                 else:
                     snapshot_zip(artifact_root, staged[1], sources=False)
             if reuse:
-                store_cache(root, staged[2])
+                try:
+                    store_cache(root, staged[2])
+                except ValueError as exc:
+                    # The command has stopped and both ZIPs are complete. Discard
+                    # a rejected cache via the existing empty-tar convention.
+                    print(f"Dependency cache not saved: {exc}", file=sys.stderr, flush=True)
+                    staged[2].seek(0)
+                    staged[2].truncate()
+                    with tarfile.open(fileobj=staged[2], mode="w"):
+                        pass
             for index in (1, 2, 0):
                 staged[index].seek(0)
                 with destinations[index].open("wb") as output:

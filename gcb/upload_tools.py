@@ -1,4 +1,3 @@
-import time
 from functools import partial
 from typing import Annotated, Literal
 
@@ -26,7 +25,7 @@ def register(tool, uploads):
         expected_revision: Revision | None = None,
         valid_hours: Annotated[int, Field(ge=1, le=168)] = 24,
     ) -> Result:
-        """Create a private upload task. For existing selected projects pin expected_revision.
+        """Create a private upload. For an existing project pass its current expected_revision. No selection needed.
         Omit it to reserve the intent to create a new project on import. Show url as a clickable Markdown link.
         After uploading the user may return to this conversation and say '已上传，继续'."""
         return uploads.create(project, expected_revision, valid_hours)
@@ -37,14 +36,8 @@ def register(tool, uploads):
         cursor: Annotated[int, Field(ge=0)] = 0,
         wait_ms: Wait = 0,
     ) -> Result:
-        """Read uploaded names, byte offsets and SHA-256. If ready, call import_upload for the same task."""
-        deadline = time.monotonic() + wait_ms / 1000
-        while True:
-            result = uploads.status(upload_id, cursor)
-            delay = deadline - time.monotonic()
-            if delay <= 0 or result["state"] in ("ready", "imported"):
-                return result
-            time.sleep(min(0.15, delay))
+        """Check unknown names, progress or a past receipt. A known upload can go straight to import_upload."""
+        return uploads.status(upload_id, cursor)
 
     @partial(
         write,
@@ -56,20 +49,25 @@ def register(tool, uploads):
         upload_id: RunID,
         mode: Literal["raw", "text", "unpack"] = "raw",
         paths: dict[str, PathArg] | None = None,
+        expected_revision: Revision | None = None,
     ) -> Result:
-        """Import all verified files in one revision. raw preserves arbitrary bytes under /attachments/<path>.
+        """Import into the bound project without switching. Returns the import revision and up to six paths.
+        Retry lost responses with the same settings. Conflicts return original files when known.
+        Older receipts may omit paths and base_revision.
+        raw preserves arbitrary bytes under /attachments/<path>.
         text stores unchanged, eligible UTF-8 in the source tree. unpack classifies a single ZIP into editable
         sources and read-only assets at their original paths. paths maps uploaded names to target names for raw/text.
         Use a new raw path for private data. Raw cannot overwrite managed text. Replacing a relative asset
-        keeps it in source ZIPs. Process inputs before publishing outputs."""
-        return uploads.apply(upload_id, mode, paths or {})
+        keeps it in source ZIPs. New raw paths can follow unrelated edits. After reviewing a conflict, reuse
+        this task with fresh paths or an explicit expected_revision. Use returned worker_path for attachments."""
+        return uploads.apply(upload_id, mode, paths or {}, expected_revision)
 
     @tool
     def list_attachments(
         project: Project, revision: Revision | None = None, cursor: Annotated[int, Field(ge=0)] = 0
     ) -> Result:
-        """Page the selected project's revision-bound binary inputs. Use worker_path to access exact bytes."""
-        with uploads.projects.store(project) as store:
+        """Page the named project's revision-bound binary inputs. Use worker_path to access exact bytes."""
+        with uploads.projects.store(project, selected=False) as store:
             if revision is None:
                 revision = store.revisions[-1]["revision"]
             if revision >= len(store.revisions):

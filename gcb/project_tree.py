@@ -2,6 +2,7 @@
 import io
 import stat
 import zipfile
+import zlib
 
 from . import capacity
 from .config import TaskLimits
@@ -44,16 +45,50 @@ class TreeStore(TaskStore):
     schema = 2
     operations = {"task_init", "edit_tree", "rollback_changes"}
 
-    def __init__(self, *args, initial_attachments=None, upload_id=None, **kwargs):
-        self.initial_attachments = initial_attachments
-        self.initial_upload = upload_id
+    def __init__(self, *args, initial_import=None, **kwargs):
+        self.initial_import = initial_import
         super().__init__(*args, **kwargs)
 
     @classmethod
     def from_archive(cls, root, raw, record):
         # The constructor checks layout and text for the entire decoded base.
-        base, _ = _decode_zip(raw)
+        try:
+            base, _ = _decode_zip(raw)
+        except (zlib.error, NotImplementedError) as exc:
+            raise WorkspaceError("task_drift") from exc
         return cls(root, base, record, LIMITS)
+
+    @classmethod
+    def discard_initial(cls, parent):
+        """Remove a staged initial generation before its only ownership record."""
+        from . import linuxfs as fs
+        from .attachments import raw_path
+        from .task_storage import LOCK_NAME, MAX_RECORD_BYTES, PENDING, digest, encode_record
+
+        entries = dict(fs.entries(parent))
+        if entries.get(LOCK_NAME) == 0:
+            del entries[LOCK_NAME]
+        if not entries:
+            return
+        name = next((key for key, kind in entries.items() if not kind and
+                     (key == cls._filename(0) or PENDING.fullmatch(key))), None)
+        if not name:
+            raise WorkspaceError("task_drift")
+        with fs.open_child(parent, None, name, False) as (fd, _, info):
+            if info.size > MAX_RECORD_BYTES:
+                raise WorkspaceError("task_drift")
+            record = cls.decode_record(fs.read_bytes(fd, info.size), parse_asset=raw_path)
+        generation = record["generation"]
+        files = record["files"]
+        if (record["revision"] != 0 or record["previous"] is not None
+                or record["base"] != digest(encode_record(files))
+                or name not in (cls._filename(0), "p-" + generation[2:])
+                or not entries.items() <= {name: 0, generation: fs.DIRECTORY}.items()):
+            raise WorkspaceError("task_drift")
+        if generation in entries:
+            check_layout(files)
+            cls.check_generation_subset(parent, record)
+        fs.discard_unpublished(parent, generation, name)
 
     def opened(self, expected=None):
         """Consume the already checked tree while still holding the catalog lock."""
@@ -64,18 +99,20 @@ class TreeStore(TaskStore):
         self._require_revision(head, expected)
         return head, tree
 
-    def commit(self, data, operation, *, target=None, attachments=None, upload_id=None):
+    def commit(self, data, operation, *, target=None, attachments=None, upload_id=None, link_objects=None):
         self._opened = None
-        if operation == "task_init":
-            attachments, upload_id = self.initial_attachments, self.initial_upload
-        capacity.room(self.workspace.root, self.limits.max_bytes)
+        if operation == "task_init" and self.initial_import:
+            attachments, upload_id, link_objects = self.initial_import
         if attachments is None and self.revisions:
             attachments = self.revisions[-1].get("attachments", {})
         if attachments:
             from .attachments import validate_layout
-            validate_layout(data, attachments)
-        with capacity.reserve(self.workspace.root, sum(len(v) for v in data.values() if v) + 8192*len(data)):
-            return super().commit(data, operation, target=target, attachments=attachments, upload_id=upload_id)
+            validate_layout(data, attachments, report_blockers=operation == "edit_tree")
+        budget = sum(len(v) for v in data.values() if v) + 8192 * len(data)
+        with capacity.reserve(self.workspace.root, budget, minimum_free=capacity.RESERVE + self.limits.max_bytes):
+            prepare = (lambda: link_objects(self.workspace.root.parent / "blobs")) if link_objects else None
+            return super().commit(data, operation, target=target, attachments=attachments,
+                                  upload_id=upload_id, prepare=prepare)
 
     def _validate_paths(self, paths):
         check_layout(paths)
@@ -166,7 +203,7 @@ def write_project_zip(tree, out):
             archive.writestr(info, raw or b"", compress_type=zipfile.ZIP_DEFLATED)
 
 
-def apply_edits(tree, operations):
+def apply_edits(tree, operations, attachments=None):
     """Validate and edit a disposable in-memory copy. Publish only after all operations succeed."""
     fields = {"mkdir": set(), "write": {"content"}, "move": {"to"}, "delete": set(),
               "replace": {"old", "content"}}
@@ -190,11 +227,17 @@ def apply_edits(tree, operations):
                 raise WorkspaceError("edit_conflict", hint="path_type")
             value = checked_text(op["content"], limit=PROJECT_FILE_BYTES)
             if path not in tree:
-                if len(tree) >= LIMITS.max_files:
-                    raise WorkspaceError("edit_limit")
                 if seen is None:
                     seen = {name.casefold() for name in tree}
-                _check_entry(tree, path, parts, seen)
+                for depth in range(1, len(parts) + 1):
+                    name = "/".join(parts[:depth])
+                    if name in tree:
+                        continue
+                    if len(tree) >= LIMITS.max_files:
+                        raise WorkspaceError("edit_limit")
+                    _check_entry(tree, name, parts[:depth], seen)
+                    if name != path:
+                        tree[name] = None
             tree[path] = value
         elif action == "replace":
             before, old = tree.get(path), checked_text(op["old"], limit=PROJECT_FILE_BYTES)
@@ -210,6 +253,15 @@ def apply_edits(tree, operations):
                 canonical_parts(dest, file=tree[path] is not None, project=True)
                 if dest in tree or dest.startswith(path + "/"):
                     raise WorkspaceError("edit_conflict")
+                if attachments and tree[path] is None:
+                    # Only exported assets belong to this subtree. Independent
+                    # inputs with the same prefix retain their paths and privacy.
+                    for name in list(attachments):
+                        if name.startswith(path + "/") and attachments[name]["relative"]:
+                            target = dest + name[len(path):]
+                            if target in attachments:
+                                raise WorkspaceError("edit_conflict", hint="asset_target")
+                            attachments[target] = attachments.pop(name)
                 for p in subtree:
                     tree[dest + p[len(path):]] = tree.pop(p)
             else:

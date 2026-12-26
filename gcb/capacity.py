@@ -1,5 +1,6 @@
 """Capacity profile shared by the operator tools and controller. Byte settings use bytes."""
 
+import logging
 import os
 import shutil
 import uuid
@@ -53,16 +54,19 @@ ATTACHMENTS = setting("ATTACHMENT_BYTES", 5120 * MIB)
 RESERVE = setting("RESERVE_BYTES", 5120 * MIB, legacy=1024 * MIB)
 
 
-def room(root, amount):
-    if shutil.disk_usage(root).free < RESERVE + amount:
+def require_free(root, minimum):
+    if shutil.disk_usage(root).free < minimum:
         raise WorkspaceError("storage_low")
 
 
 # A short directory flock protects admission across the controller and IAP processes.
 # A held flock on each reservation disappears automatically if its writer dies.
 @contextmanager
-def reserve(root, amount):
+def reserve(root, amount, *, minimum_free=0):
+    """Check the operation's free-space floor and, in extended mode, reserve its actual budget."""
     if not ENABLED:
+        if minimum_free:
+            require_free(root, minimum_free)
         yield
         return
     import fcntl
@@ -70,7 +74,6 @@ def reserve(root, amount):
     ledger = Path(os.environ.get("GCB_CAPACITY_ROOT", "/var/lib/gcb-p43c-projects")) / ".capacity"
     ledger.mkdir(mode=0o700, exist_ok=True)
     parent = os.open(ledger, os.O_DIRECTORY)
-    entry = None
     try:
         fcntl.flock(parent, fcntl.LOCK_EX)
         total = amount
@@ -81,16 +84,18 @@ def reserve(root, amount):
                 except BlockingIOError:
                     total += int(path.name.split("-")[0])
                 else:
-                    path.unlink()
-        room(root, total)
+                    # The exclusive lock already proves this reservation is idle.
+                    try:
+                        path.unlink()
+                    except PermissionError:
+                        logging.getLogger(__name__).warning("Idle reservation cleanup deferred: %s", path)
+        require_free(root, max(minimum_free, RESERVE + total))
         name = ledger / (str(amount) + "-" + uuid.uuid4().hex)
-        entry = name.open("xb")
-        fcntl.flock(entry, fcntl.LOCK_EX)
-        fcntl.flock(parent, fcntl.LOCK_UN)
-        yield
+        # Closing the file releases the reservation, just as on process exit.
+        # The next admission reaps unlocked entries under the directory lock.
+        with name.open("xb") as entry:
+            fcntl.flock(entry, fcntl.LOCK_EX)
+            fcntl.flock(parent, fcntl.LOCK_UN)
+            yield
     finally:
-        if entry:
-            fcntl.flock(parent, fcntl.LOCK_EX)
-            name.unlink(missing_ok=True)
-            entry.close()
         os.close(parent)

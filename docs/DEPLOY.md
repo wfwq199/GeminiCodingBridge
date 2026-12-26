@@ -78,28 +78,15 @@ sudo bash /opt/gcb-p53/app/deploy/systemd/prepare-state.sh
 
 ## 3　创建专用身份和配置
 
-1. 将 [cloud.example.toml](../deploy/cloud.example.toml) 复制到仓库外。替换所有示例域名，令 resource、issuer、introspection_client_id、allowed_origins 相互匹配。Realm 名应与内省路径一致。保留示例的存储路径和回环端口。控制域名必须只用于这个实例，示例的 UUID 稍后会换成新用户的 sub。
-2. 保持 `owner_oauth` 和关闭预览。若需直接浏览器下载，先阅读[交付策略](OPERATIONS.md)。示例使用扩展档。控制器与代理渲染应采用相同容量变量。
-3. 只为新 Realm 使用下面的生成器。它只在本地创建私有文件，绝不向 Keycloak 提交请求。省略 `--enable-development` 只给读权限。包含此参数会允许登录客户端为所有者申请写入和执行权限，需要明确同意。
+1. 准备专用控制域名。下面的命令从 [cloud.example.toml](../deploy/cloud.example.toml) 同时生成控制器配置和新 Realm 的私有材料。只填写一次自己的裸域名，保留专用路径、回环端口和示例中的用户 ID 占位符。工具会把新用户的 sub 写入新配置，不覆盖已有配置或 Realm 目录。
+2. 保持 `owner_oauth` 和关闭预览。若需直接浏览器下载，先阅读[交付策略](OPERATIONS.md)。控制器配置检查和 nginx 渲染在同一环境下执行。示例应显示 `capacity=extended`、`uploads=on` 和 `preview=off`。
+3. 以下生成器只为全新 Realm 创建本地文件，不连接 Keycloak。省略 `--enable-development` 只给读权限。示例包含此参数，允许所有者申请写入和执行权限，使用前须明确同意。已有核对过的 Google 回调时，可在生成命令中附加 `--callback "$callback"`。未知时留空，按下一节处理。
 
 ```bash
-cp deploy/cloud.example.toml "$work/cloud.toml"
-# 用自己的编辑器替换 bridge.example.org，确认 Realm 名及所有 URL
-"${EDITOR:-vi}" "$work/cloud.toml"
+if [[ -z ${host:-} ]]; then read -r -p '专用域名（不含 https://） ' host; fi
 export GCB_EXTENDED_CAPACITY=1
-"$py" -B -m gcb --config "$work/cloud.toml" --check-config
-"$py" -B -m deploy.new_realm "$work/cloud.toml" "$work/private" --enable-development
-"$py" -IB - "$work" <<'PY'
-from pathlib import Path
-from uuid import UUID
-import sys
-base = Path(sys.argv[1])
-p = base / 'cloud.toml'
-s = p.read_text()
-dummy = '00000000-0000-4000-8000-000000000001'
-assert s.count(dummy) == 1
-p.write_text(s.replace(dummy, str(UUID((base/'private/subject').read_text()))))
-PY
+"$py" -B -m deploy.new_realm deploy/cloud.example.toml "$work/private" \
+    --host "$host" --output-config "$work/cloud.toml" --enable-development
 "$py" -B -m gcb --config "$work/cloud.toml" --check-config
 "$py" -B -m deploy.render_nginx "$work/cloud.toml" > "$work/nginx.conf"
 sudo install -o root -g gcb -m 0640 "$work/cloud.toml" /etc/gcb-public/cloud.toml
@@ -134,7 +121,7 @@ KC_CACHE=local
 - 如果自行部署，先以 Keycloak 服务身份在其安装目录执行 `bin/kc.sh build --db=postgres`，再使用 `bin/kc.sh start --optimized`，由操作系统服务管理进程。数据库密码、管理员初始化和备份仍由操作人管理。
 - 通过本机受保护的管理界面创建 Realm，选择生成的 `<realm>-realm.json` 导入。也可让专用 Keycloak 账户在首次启动时只读访问该导入文件，放入其 data/import 并使用 `start --optimized --import-realm`。确认成功后移出导入目录，保留受保护的恢复副本。不要覆盖现有 Realm。
 - 登录客户端须为 confidential、授权码流、PKCE S256。内省客户端 ID 等于资源 URL。检查用户实际 sub 与配置一致，令牌受众包含该资源。开发档需要 workspace:read、workspace:write、workspace:execute。offline_access 为可选作用域，需同时核对角色映射和用户角色。
-- 初次模板不包含回调。应用注册时只登记实际观察到、核对过的那条 Google HTTPS 回调，保留路径，禁止通配、查询和片段。若遇到 Invalid parameter: redirect_uri，只从自己的测试应用确认该参数，勿分享完整授权 URL。更新后重新发起授权。管理端和内省端点不能通过公网访问。
+- 未传 `--callback` 时，初次模板的回调列表为空。应用注册时只登记实际观察到、核对过的那条 Google HTTPS 回调，保留路径，禁止通配、查询和片段。若遇到 Invalid parameter: redirect_uri，只从自己的测试应用确认该参数，勿分享完整授权 URL。更新后重新发起授权。管理端和内省端点不能通过公网访问。
 
 ### 清理临时凭据
 

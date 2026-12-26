@@ -11,6 +11,7 @@ from pydantic import Field
 from starlette.datastructures import Headers
 from starlette.responses import FileResponse, Response
 
+from .auth import IntrospectionUnavailable
 from .config import SCOPE, WRITE_SCOPE
 from .errors import WorkspaceError
 from .project_tools import Key, PathArg, Project, Result, Revision, RunID
@@ -41,9 +42,9 @@ def register(tool, deliveries):
     write = partial(tool, required_scope=WRITE_SCOPE, audit_intent=True, annotations=ToolAnnotations(
         readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False))
 
-    description = ("Freeze selected objects. For build_zip or build_file pass a successful run_id with unchanged "
+    description = ("Publish directly, without an export step. For build_zip or build_file pass a successful run_id with unchanged "
                    "sources. For build_file also pass its exact ZIP member. Optional test_run_id must match the "
-                   "snapshot. Reuse idempotency_key on retry.")
+                   "snapshot. Reuse idempotency_key on retry. Report access_until as the current link deadline.")
     if deliveries.policy.access_mode == "owner_oauth":
         description += " Each download requires the owner's OAuth bearer token."
     else:
@@ -76,7 +77,7 @@ def register(tool, deliveries):
 
     @partial(tool, annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
     def get_delivery(project: Project, delivery_id: RunID, issue_links: bool = False) -> Result:
-        """Inspect a manifest. Set issue_links to sign fresh download URLs and an enabled online preview URL."""
+        """Inspect a manifest. Set issue_links for fresh URLs. access_until also accounts for storage retention."""
         if issue_links and WRITE_SCOPE not in get_access_token().scopes:
             raise WorkspaceError("write_scope_required")
         return deliveries.get(project, delivery_id, issue_links)
@@ -108,7 +109,10 @@ async def download(store, verifier, scope, receive, send):
     if store.policy.access_mode == "owner_oauth":
         auth = Headers(scope=scope).getlist("authorization")
         scheme, _, value = auth[0].partition(" ") if len(auth) == 1 else ("", "", "")
-        access = await verifier.verify_token(value) if scheme.lower() == "bearer" else None
+        try:
+            access = await verifier.introspect(value) if scheme.lower() == "bearer" else None
+        except IntrospectionUnavailable:
+            return await Response(status_code=503, headers=headers)(scope, receive, send)
         if access is None or SCOPE not in access.scopes:
             return await Response(status_code=401, headers=headers | {"www-authenticate": "Bearer"})(scope, receive, send)
     opened = await anyio.to_thread.run_sync(store.open_download, path[len("/files/"):])

@@ -47,15 +47,17 @@ async function upload(intake) {
   }
   vm.runInNewContext(script, {
     document: {getElementById: get, createElement: element, createTextNode: text => text},
-    sha256: digest, fetch, TypeError, setTimeout: (done, delay) => { delays.push(delay); queueMicrotask(done); },
+    sha256: digest, fetch, TypeError, AbortController, clearTimeout, setTimeout: (done, delay) => { delays.push(delay); queueMicrotask(done); },
   });
   await new Promise(setImmediate);
   return {calls, delays, manifests, get hashes() { return hashes; },
     message: () => get("message").textContent,
-    select(text) {
+    get,
+    select(text, drop=false) {
       const file = new Blob([text]);
       Object.defineProperty(file, "name", {value: "data.csv"});
-      get("files").onchange({target: {files: [file]}});
+      if (drop) return get("drop").ondrop({preventDefault(){}, dataTransfer: {files: [file]}});
+      return get("files").onchange({target: {files: [file]}});
     },
     start: () => get("submit").onclick(),
   };
@@ -70,8 +72,7 @@ test("backs off, honors Retry-After, and resumes at the committed offset", async
     }
     if (route === "chunk/0/2" && attempt === 1) return reply({}, 429, "1");
   });
-  app.select("abcdef");
-  await app.start();
+  await app.select("abcdef");
   assert.match(app.message(), /所有文件已校验/);
   assert.deepEqual(app.calls.filter(route => route.startsWith("chunk/")),
     ["chunk/0/0", "chunk/0/2", "chunk/0/2", "chunk/0/4"]);
@@ -81,18 +82,90 @@ test("backs off, honors Retry-After, and resumes at the committed offset", async
 test("stops after bounded failures and reuses the digest until the selection changes", async () => {
   const app = await upload((route, attempt, _commit, reply) => {
     if (route === "chunk/0/0" && attempt <= 4) return reply({}, 503);
-    if (route === "manifest" && attempt === 3) return reply({}, 409);
   });
-  app.select("abcdef");
-  await app.start();
+  await app.select("abcdef", true);
   assert.match(app.message(), /重试/);
   assert.equal(app.calls.filter(route => route === "chunk/0/0").length, 4);
   await app.start();
   assert.match(app.message(), /所有文件已校验/);
   assert.equal(app.hashes, 1);
-  app.select("ghijkl");
-  await app.start();
+  assert.equal(app.get("submit").hidden, true);
+});
+
+test("changing a failed selection recomputes the digest, manifest conflicts need the original batch", async () => {
+  const app = await upload((route, _attempt, _commit, reply) => {
+    if (route === "manifest") return reply({}, 409);
+  });
+  await app.select("abcdef");
+  await app.select("ghijkl");
   assert.equal(app.hashes, 2);
   assert.equal(app.manifests.at(-1)[0].sha, sha("ghijkl"));
-  assert.match(app.message(), /409/);
+  assert.match(app.message(), /409.*原批次/);
+  assert.equal(app.get("submit").hidden, true);
+});
+
+test("initial expiry and upload failures offer the relevant recovery", async () => {
+  const expired = await upload((_route, _attempt, _commit, reply) => reply({}, 404));
+  assert.match(expired.message(), /新.*链接/);
+  assert.doesNotMatch(expired.message(), /刷新|重选|重试/);
+  assert.equal(expired.get("files").disabled, true);
+  for (const [status, hint] of [[404,/新.*链接/], [413,/限制/], [507,/空间/]]) {
+    const app = await upload((route, _attempt, _commit, reply) => {
+      if (route === "manifest") return reply({}, status);
+    });
+    await app.select("abc");
+    assert.match(app.message(), hint);
+    assert.doesNotMatch(app.message(), /重新选择|重选/);
+    assert.equal(app.get("submit").hidden, status === 404);
+  }
+});
+
+test("whole-file failure follows the reset offset and skips other completed files", async () => {
+  const app = await upload((route, attempt, _commit, reply) => {
+    if (route === "status" && attempt > 1)
+      return reply({files:[{idx:0,offset:attempt===2 ? 0 : 2,size:2},
+        {idx:1,offset:attempt===4 ? 4 : 0,size:4}], state:attempt===4 ? "ready" : "receiving"});
+    if (route === "chunk/1/2" && attempt === 1) return reply({code:"upload_digest"}, 422);
+  });
+  const files = ["ab", "cdef"].map((data,i) => Object.assign(new Blob([data]), {name:i+".csv"}));
+  await app.get("files").onchange({target:{files}});
+  assert.match(app.message(), /整文件.*从头.*其他文件/);
+  await app.start();
+  assert.deepEqual(app.calls.filter(route => route.startsWith("chunk/")),
+    ["chunk/0/0", "chunk/1/0", "chunk/1/2", "chunk/1/0", "chunk/1/2"]);
+  assert.equal(app.hashes, 3);
+  assert.match(app.message(), /所有文件已校验/);
+});
+
+test("a chunk conflict checks the stored offset before sending more data", async () => {
+  const app = await upload((route, attempt, commit, reply) => {
+    if (route === "chunk/0/0" && attempt === 1) {
+      commit(2);
+      return reply({}, 409);
+    }
+  });
+  await app.select("abcd");
+  assert.deepEqual(app.calls.filter(route => route.startsWith("chunk/")), ["chunk/0/0", "chunk/0/2"]);
+  assert.match(app.message(), /所有文件已校验/);
+});
+
+test("pausing during hashing stops before upload, resume needs no new selection", async () => {
+  const app = await upload(() => {});
+  const started = app.select("multiple chunks");
+  app.start();
+  await started;
+  assert.match(app.message(), /暂停/);
+  assert.equal(app.manifests.length, 0);
+  await app.start();
+  assert.match(app.message(), /所有文件已校验/);
+});
+
+test("invalid batches do not start network intake", async () => {
+  const app = await upload(() => {});
+  await app.select("x".repeat(33));
+  assert.match(app.message(), /大小/);
+  await app.get("files").onchange({target: {files:[{name:"one",size:0},{name:"ONE",size:0}]}});
+  assert.match(app.message(), /重名/);
+  assert.deepEqual(app.calls, ["status"]);
+  assert.equal(app.hashes, 0);
 });

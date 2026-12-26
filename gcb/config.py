@@ -1,5 +1,6 @@
 """Configuration for the Windows and Linux GCB tool profiles."""
 
+import logging
 import os
 import platform
 import re
@@ -310,6 +311,15 @@ class Settings:
             raise LinuxMinimalConfigError("Linux coding requires editing and explicit OAuth clients without Git or test profiles")
         if self.tool_profile in LINUX_EXECUTION and len(self.allowed_client_ids) != 1:
             raise LinuxMinimalConfigError("Execution requires one dedicated OAuth client")
+        self.validate_linux_storage()
+
+    def validate_linux_storage(self):
+        # Frozen options cannot change between load and startup. Filesystem paths can.
+        if self.tool_profile == "minimal":
+            check_linux_audit_path(self.audit_dir)
+            if overlaps(self.audit_dir, PROJECT):
+                raise LinuxMinimalConfigError("Linux audit_dir must be separate from the application tree")
+            return
         paths = self.linux_storage
         # Older project configs name a publication left over from the single-task profile.
         # Validate it if supplied, but the project catalog never opens it.
@@ -331,9 +341,7 @@ class Settings:
                 self.publication_manifest, self.git_executable, self.git_scratch_dir, self.edit_task_root,
                 self.test_profiles_file, self.test_scratch_dir))):
             raise LinuxMinimalConfigError("Linux minimal accepts only the bundled fixture defaults")
-        check_linux_audit_path(self.audit_dir)
-        if overlaps(self.audit_dir, PROJECT):
-            raise LinuxMinimalConfigError("Linux audit_dir must be separate from the application tree")
+        self.validate_linux_storage()
 
     @property
     def manifest_path(self):
@@ -346,8 +354,11 @@ class Settings:
 
     @classmethod
     def load(cls, path):
-        with path.open("rb") as stream:
-            data = tomllib.load(stream)
+        return cls.from_toml(path, path.read_text(encoding="utf-8"))
+
+    @classmethod
+    def from_toml(cls, path, text):
+        data = tomllib.loads(text)
         known = {item.name for item in fields(cls)}
         if data.keys() - known:
             raise ValueError("Unknown configuration key")
@@ -365,7 +376,12 @@ class Settings:
         if "task_limits" in data:
             if data.get("tool_profile") not in LINUX_CODING or not isinstance(data["task_limits"], dict):
                 raise ValueError("task_limits requires a Linux coding profile and a TOML table")
-            data["task_limits"] = TaskLimits(**data["task_limits"])
+            supplied = data["task_limits"]
+            data["task_limits"] = TaskLimits(**supplied)
+            if supplied and data["tool_profile"] in LINUX_PROJECTS:
+                logging.getLogger(__name__).warning(
+                    "Ignoring single-task [task_limits] for %s (%s). Project capacity uses the GCB environment.",
+                    data["tool_profile"], ", ".join(sorted(supplied)))
         if "delivery" in data:
             options = data["delivery"]
             if not isinstance(options, dict) or not isinstance(options.get("root"), str):

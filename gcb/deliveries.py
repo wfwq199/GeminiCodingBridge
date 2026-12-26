@@ -35,6 +35,7 @@ class Deliveries:
         self.root = policy.root
         self.origin = resource_url.removesuffix("/mcp")
         self.projects, self.runs = projects, runs
+        self.uploads = None
         self.clock = clock
         # ProjectRuns holds the controller's exclusive process lease. Serialize index changes,
         # filesystem cleanup and opening download descriptors inside that process.
@@ -117,6 +118,7 @@ class Deliveries:
             if removed or row["revoked"]:
                 raise WorkspaceError("delivery_inactive")
             expiry = now + self.policy.link_days * DAY
+            result["access_until"] = expiry if until is None else min(expiry, until)
             if "preview" in result:
                 from .previews import OPEN, token
                 preview = result["preview"]
@@ -129,22 +131,23 @@ class Deliveries:
         return result
 
     def _freeze(self, stage, project, revision, kinds, run_id, member, test_run_id, remaining):
-        # Keep complete imported project archives on disk rather than duplicating large assets in RAM.
-        if hasattr(self.projects,"write_export"):
-            source = stage / ".source.zip"
-            with source.open("x+b") as out:
-                shared = "source_zip" in kinds and self.policy.access_mode == "shared"
-                export = self.projects.write_export(project, revision, out, shared_source=shared)
-        else:
-            source, export = self.projects.export(project, revision)
+        source = stage / ".source.zip"
+        with source.open("x+b") as out:
+            shared = "source_zip" in kinds and self.policy.access_mode == "shared"
+            export = self.projects.write_export(project, revision, out, shared_source=shared)
         manifest = dict(project=project, revision=revision, snapshot_sha256=export["snapshot_sha256"],
                         source_zip_sha256=export["zip_sha256"], objects=[])
-        if test_run_id:
-            test = self.runs.get_run(test_run_id, project)
-            if (test["action"] not in ("test_project", "run_command") or test["state"] != "succeeded"
-                    or test["revision"] != revision or test["snapshot_sha256"] != export["snapshot_sha256"]
-                    or (test["action"] == "run_command" and test.get("source_changes") != 0)):
+        for proof in dict.fromkeys((run_id, test_run_id)):
+            if not proof:
+                continue
+            receipt = self.runs.receipt(proof, project)
+            if receipt.get("error") == "run_history_unavailable":
+                raise WorkspaceError("run_history_unavailable")
+            if (receipt["action"] not in ("test_project", "run_command") or receipt["state"] != "succeeded"
+                    or receipt["revision"] != revision or receipt["snapshot_sha256"] != export["snapshot_sha256"]
+                    or (receipt["action"] == "run_command" and receipt.get("source_changes") != 0)):
                 raise WorkspaceError("task_drift")
+        if test_run_id:
             manifest["test_run_id"] = test_run_id
 
         def add(kind, filename, size, write):
@@ -165,39 +168,37 @@ class Deliveries:
 
         if "source_zip" in kinds:
             filename = f"{project}-r{revision}-source.zip"
-            if isinstance(source, Path):
-                size = source.stat().st_size
-                if size != export["bytes"]:
-                    raise WorkspaceError("task_drift")
-                if size > remaining or shutil.disk_usage(self.root).free < self.policy.reserve_bytes:
-                    raise WorkspaceError("storage_low")
-                with source.open("rb") as stream:
-                    os.fchmod(stream.fileno(), 0o400)
-                    os.fsync(stream.fileno())
-                source.replace(stage / "0")
-                remaining -= size
-                manifest["objects"].append(dict(kind="source_zip", filename=filename, bytes=size,
-                                                sha256=export["zip_sha256"]))
-            else:
-                add("source_zip", filename, len(source), lambda out: out.write(source))
-        elif isinstance(source, Path):
+            size = source.stat().st_size
+            if size != export["bytes"]:
+                raise WorkspaceError("task_drift")
+            if size > remaining or shutil.disk_usage(self.root).free < self.policy.reserve_bytes:
+                raise WorkspaceError("storage_low")
+            with source.open("rb") as stream:
+                os.fchmod(stream.fileno(), 0o400)
+                os.fsync(stream.fileno())
+            source.replace(stage / "0")
+            remaining -= size
+            manifest["objects"].append(dict(kind="source_zip", filename=filename, bytes=size,
+                                            sha256=export["zip_sha256"]))
+        else:
             source.unlink()
         if not run_id:
             return manifest
         results = self.runs.results
         with results.locked():  # same directory flock as IAP clean-artifact
-            meta = results.manifest(project, run_id)
-            if meta["owner"] != self.runs.owner:
-                raise WorkspaceError("run_missing")
+            meta = results.manifest(project, run_id, self.runs.owner)
             if (meta["revision"] != revision or meta["snapshot_sha256"] != export["snapshot_sha256"]
                     or meta["receipt"]["action"] != "run_command" or meta["state"] != "succeeded"
                     or meta.get("source_changes") != 0 or not meta.get("artifact_sha256")):
                 raise WorkspaceError("task_drift")
             path = results.location(project, run_id) / "artifact.zip"
-            if not path.is_file():
-                raise WorkspaceError("run_result_missing")
             try:
-                if path.stat().st_size != meta["artifact_bytes"] or verify_artifact(path) != meta["artifact_sha256"]:
+                info = path.stat()
+            except FileNotFoundError:
+                raise WorkspaceError("run_result_missing") from None
+            try:
+                if (not stat.S_ISREG(info.st_mode) or info.st_size != meta["artifact_bytes"]
+                        or verify_artifact(path) != meta["artifact_sha256"]):
                     raise WorkspaceError("task_drift")
                 manifest["build"] = {k: meta[k] for k in ("run_id", "supply_id", "artifact_sha256", "artifact_bytes")}
                 if "build_zip" in kinds:
@@ -223,8 +224,6 @@ class Deliveries:
 
     def _stage_preview(self, manifest, objects, site, entry, spa, remaining):
         from .previews import extract
-        if not self.policy.preview_domain:
-            raise WorkspaceError("preview_disabled")
         for index, obj in enumerate(manifest["objects"]):
             if obj["kind"] == "build_zip" and obj["sha256"] == manifest["build"]["artifact_sha256"]:
                 return extract(objects / str(index), obj["sha256"], site, entry, spa, remaining, self.policy.reserve_bytes)

@@ -5,9 +5,8 @@ import os
 import threading
 import time
 import uuid
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from dataclasses import dataclass
-from pathlib import Path
 
 from . import winfs
 from .gitworker import JobLimits, JobRunError, run_bounded
@@ -18,7 +17,6 @@ from .workspace import MAX_FILE_BYTES, Workspace, WorkspaceError
 
 LOCK_NAME = ".gcb-tests.lock"
 SUITE_NAME = "test_inventory.py"
-INTERPRETER_LIMIT = 8 * 1024 * 1024
 FILE_DISPOSITION_INFORMATION = 13
 
 
@@ -29,21 +27,6 @@ class WorkerResult:
     output: bytes = b""
     output_truncated: bool = False
     environment_id: str | None = None
-
-
-@contextmanager
-def _verified_interpreter(interpreter, expected_sha256):
-    path = Path(interpreter)
-    if not path.is_absolute() or path.name.casefold() != "python.exe":
-        raise OSError("interpreter denied")
-    with Workspace(path.parent) as workspace:
-        with workspace.open_parts((path.name,), directory=False) as (handle, _, entry):
-            if not 0 < entry.size <= INTERPRETER_LIMIT:
-                raise OSError("interpreter denied")
-            raw = winfs.read_bytes(handle, entry.size + 1)
-            if len(raw) != entry.size or digest(raw) != expected_sha256:
-                raise OSError("interpreter denied")
-            yield str(path)
 
 
 def _delete_known(parent, parent_name, name, directory, identity):

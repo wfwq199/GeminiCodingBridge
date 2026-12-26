@@ -1,10 +1,14 @@
 """Local single-owner catalog. Project IDs never refer to operator filesystem paths."""
 import hashlib
 import io
+import logging
+import shutil
 import zipfile
 import os
 import re
+import stat
 import tempfile
+import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -12,7 +16,7 @@ from . import capacity
 from .errors import WorkspaceError
 from .project_tree import LIMITS, TreeStore, apply_edits, write_project_zip, read_zip
 from .task_storage import canonical_parts, digest, encode_record
-from .workspace import component_valid
+from .workspace import MAX_OUTPUT_BYTES, MAX_SCAN_SECONDS, component_valid, parse_path, read_text, search_hit
 
 PROJECT_ID = r"^[a-z][a-z0-9-]{0,39}$"
 ROOT = Path("/var/lib/gcb-p43b-projects")
@@ -31,12 +35,89 @@ def revision_digest(record):
     return digest(encode_record(value))
 
 
+@contextmanager
+def scratch(parent, prefix):
+    path = Path(tempfile.mkdtemp(dir=parent, prefix=prefix))
+    try:
+        yield path
+    finally:
+        try:
+            shutil.rmtree(path)
+        except OSError:
+            logging.getLogger(__name__).warning("Scratch cleanup deferred: %s", path, exc_info=True)
+
+
+def reclaim_scratch(root, prefix, check):
+    """The catalog lock or run lease excludes active writers. Validate before deleting."""
+    from .linuxfs import _empty_directory, open_child
+
+    for name in os.listdir(root):
+        if not re.fullmatch(re.escape(prefix) + "[a-z0-9_]{8}", name):
+            continue
+        try:
+            with open_child(root, None, name, True) as (fd, _, _):
+                check(fd)
+                _empty_directory(fd, allow_hardlinks=True)
+            os.rmdir(name, dir_fd=root)
+        except (OSError, WorkspaceError):
+            logging.getLogger(__name__).warning("Scratch cleanup deferred: %s", name, exc_info=True)
+
+
 class Projects:
     def __init__(self, root, record):
         from .linuxfs import check_task_parent
         check_task_parent(root)
         self.root = root
         self.record = record
+
+    def clean_scratch(self):
+        with self.locked() as fd:
+            reclaim_scratch(fd, ".import-", self._check_import)
+
+    def _check_import(self, fd):
+        from .attachments import pool_link
+        from .linuxfs import DIRECTORY, entries, open_child
+
+        root = dict(entries(fd))
+        if not root:
+            return
+        if root != {"project": DIRECTORY}:
+            raise WorkspaceError("task_drift")
+        with open_child(fd, None, "project", True) as (project, _, _):
+            children = dict(entries(project))
+            allowed = {"base.zip": 0, "blobs": DIRECTORY, "history": DIRECTORY}
+            if not children.items() <= allowed.items():
+                raise WorkspaceError("task_drift")
+            if "blobs" in children:
+                objects = self.root / ".uploads" / "objects"
+                with open_child(project, None, "blobs", True) as (blobs, _, _):
+                    for name in os.listdir(blobs):
+                        info = os.stat(name, dir_fd=blobs, follow_symlinks=False)
+                        if not pool_link(objects, name, info):
+                            raise WorkspaceError("task_drift")
+            if "history" in children:
+                with open_child(project, None, "history", True) as (history, _, _):
+                    TreeStore.discard_initial(history)
+
+    def _slot(self, project):
+        # The catalog lock protects both an active directory and its archive marker.
+        try:
+            slot = (self.root / project).lstat()
+        except FileNotFoundError:
+            return None
+        if stat.S_ISDIR(slot.st_mode):
+            return "active"
+        if stat.S_ISREG(slot.st_mode) and not slot.st_size:
+            return "archived"
+        raise WorkspaceError("task_drift")
+
+    def require_new_id(self, project, *, bound=False):
+        slot = self._slot(project)
+        if slot == "archived":
+            raise WorkspaceError("project_exists", hint="archived")
+        if slot:
+            raise WorkspaceError("project_exists", hint="upload_name_taken" if bound else None)
+
 
     @contextmanager
     def locked(self):
@@ -72,16 +153,16 @@ class Projects:
     def create(self, project, archive=None, *, imported=None):
         project_name(project)
         base, omitted = ({}, 0) if archive is None else read_zip(archive)
+        initial = None
         if imported is not None:
-            base, attachments, upload_id, link_objects = imported
+            base, *initial = imported
         with self.locked() as fd:
             dest = self.root / project
-            if dest.exists():
-                raise WorkspaceError("project_exists")
+            self.require_new_id(project, bound=imported is not None)
             if len(self.names()) >= capacity.PROJECTS:
                 raise WorkspaceError("edit_limit")
-            with tempfile.TemporaryDirectory(prefix=".import-", dir=self.root) as temp:
-                stage = Path(temp) / "project"
+            with scratch(self.root, ".import-") as temp:
+                stage = temp / "project"
                 stage.mkdir(mode=0o700)
                 with capacity.reserve(stage,capacity.SOURCE_ZIP), (stage / "base.zip").open("xb") as output:
                     write_project_zip(base, output)
@@ -89,18 +170,21 @@ class Projects:
                         raise WorkspaceError("edit_limit")
                     output.flush()
                     os.fsync(output.fileno())
-                initial = {}
-                if imported is not None:
-                    link_objects(stage / "blobs")
-                    initial = dict(initial_attachments=attachments, upload_id=upload_id)
-                with closing(TreeStore(stage / "history", base, self.record, LIMITS, **initial)) as store:
+                with closing(TreeStore(stage / "history", base, self.record, LIMITS, initial_import=initial)) as store:
                     revision = store.revisions[-1]["revision"]
                 stage.rename(dest)
                 os.fsync(fd)
             if archive is None:
-                self._select(project, fd)
+                try:
+                    self._select(project, fd)
+                except OSError:
+                    if imported is None:
+                        raise
+                    # Import publication is durable. A selection failure must not hide its receipt.
+                    logging.getLogger(__name__).warning("Imported project selection failed", exc_info=True)
+                    return {"project": project, "revision": revision}
             return {"project": project, "revision": revision, "entries": len(base), "omitted": omitted,
-                    "selected": self.selected()}
+                    "selected": project if archive is None else self.selected()}
 
     def select(self, project):
         project_name(project)
@@ -110,11 +194,30 @@ class Projects:
                 self._select(project, fd)
             return {"selected": project, "revision": revision}
 
-    def _open_store(self, project):
-        # Caller holds the catalog lock and has validated the project ID.
+    @contextmanager
+    def upload_history(self, project):
+        """Resolve an unacknowledged import under the same lock as archive_project."""
+        project_name(project)
+        with self.locked():
+            store = self._open_store(project, recover=True)
+            if store is None:
+                yield None
+            else:
+                with closing(store):
+                    yield store
+
+    def _open_store(self, project, *, recover=False):
+        # Only recovery can inspect archived history or establish that a project was never created.
+        slot = self._slot(project)
         root = self.root / project
-        if not root.is_dir():
-            raise WorkspaceError("project_missing")
+        if slot != "active":
+            if not recover:
+                raise WorkspaceError("project_missing", hint=slot)
+            if slot is None:
+                return None
+            root = self.root / ".archived" / project
+            if not stat.S_ISDIR(root.parent.lstat().st_mode) or not stat.S_ISDIR(root.lstat().st_mode):
+                raise WorkspaceError("task_drift")
         history = root / "history"
         # Only create() initializes a journal. An existing project must already have r0.
         if not (history / TreeStore._filename(0)).is_file():
@@ -137,7 +240,7 @@ class Projects:
             return store.revisions[-1]["revision"]
 
     def info(self, project):
-        with self.store(project) as store:
+        with self.store(project, selected=False) as store:
             head = store.revisions[-1]
             return {"project": project, "revision": head["revision"], "base_id": store.base_id,
                     "limits": {"entries": LIMITS.max_files, "bytes": LIMITS.max_bytes,
@@ -146,7 +249,7 @@ class Projects:
     def listing_files(self, project, path, cursor, limit, revision):
         if path != ".":
             canonical_parts(path, file=False)
-        with self.store(project) as store:
+        with self.store(project, selected=False) as store:
             head, tree = store.opened(revision)
             if path != "." and tree.get(path, False) is not None:
                 raise WorkspaceError("path_missing")
@@ -157,31 +260,75 @@ class Projects:
                     "entries": [{"path": p, "kind": "directory" if tree[p] is None else "file"} for p in page],
                     "next_cursor": cursor + len(page) if cursor + len(page) < len(names) else None}
 
-    def read(self, project, method, *args):
-        with self.store(project) as store:
-            head = store.revisions[-1]
-            if method == "search_code" and head["files"].get(args[1], False) is None:
-                prefix = args[1] + "/"
-                if not any(raw is not None and path.startswith(prefix) for path, raw in head["files"].items()):
-                    return {"project": project, "revision": head["revision"], "matches": [], "truncated": False}
-            with store.view(head) as view:
-                result = getattr(view, method)(*args)
-            return result | {"revision": head["revision"], "project": project}
+    def read_file(self, project, path, start_line, max_lines, start_char, revision):
+        path = "/".join(parse_path(path, file=True, project=True))
+        with self.store(project, selected=False) as store:
+            head, tree = store.opened(revision)
+        raw = tree.get(path)
+        if raw is None:
+            raise WorkspaceError("path_missing")
+        result = read_text(path, raw.decode("utf-8-sig"), start_line, max_lines, start_char)
+        if result["line_byte_limit_reached"]:
+            result["next_char"] = start_char + len(result["content"])
+        return result | {"revision": head["revision"], "project": project}
+
+    def search_code(self, project, query, path, limit, cursor):
+        revision, start, first = map(int, cursor.split(":")) if cursor else (None, 0, 1)
+        with self.store(project, selected=False) as store:
+            head, tree = store.opened(revision)
+        # Only the validated text snapshot participates, never raw attachments or live disk.
+        path = path.replace("\\", "/")
+        if path != "." and path not in tree:
+            parse_path(path)
+            raise WorkspaceError("path_missing")
+        if tree.get(path) is not None:
+            files = [path]
+        else:
+            prefix = "" if path == "." else path + "/"
+            files = sorted(p for p, raw in tree.items() if raw is not None and p.startswith(prefix))
+        matches = []
+        result = {"project": project, "revision": head["revision"], "matches": matches}
+        deadline = time.monotonic() + MAX_SCAN_SECONDS
+        remaining = MAX_OUTPUT_BYTES
+        for index in range(start, len(files)):
+            if index > start and time.monotonic() >= deadline:
+                return result | {"truncated": True, "next_cursor": f"{head['revision']}:{index}:1"}
+            name = files[index]
+            text = tree[name].decode("utf-8-sig")
+            if query not in text:
+                continue
+            for number, line in enumerate(text.splitlines(), 1):
+                if index == start and number < first:
+                    continue
+                column = line.find(query)
+                if column < 0:
+                    continue
+                hit, size = search_hit(name, number, line, column)
+                if len(matches) == limit or size > remaining:
+                    return result | {"truncated": True, "next_cursor": f"{head['revision']}:{index}:{number}"}
+                remaining -= size
+                matches.append(hit)
+        return result | {"truncated": False}
 
     def edit(self, project, revision, operations):
         with self.store(project) as store:
-            _, tree = store.opened(revision)
-            apply_edits(tree, operations)
-            head = store.commit(tree, "edit_tree")
+            head, tree = store.opened(revision)
+            attachments = dict(head.get("attachments", {}))
+            apply_edits(tree, operations, attachments)
+            head = store.commit(tree, "edit_tree", attachments=attachments)
             return {"project": project, "revision": head["revision"], "applied": len(operations)}
 
     def history(self, project):
-        with self.store(project) as store:
+        with self.store(project, selected=False) as store:
             return {"project": project, "revisions": [{k: r[k] for k in ("revision", "operation", "target")}
                                                        for r in store.revisions.headers]}
 
     def changes(self, project, revision, base, cursor):
-        with self.store(project) as store:
+        with self.store(project, selected=False) as store:
+            if revision is None:
+                if cursor:
+                    raise WorkspaceError("invalid_arguments", hint="page_revision")
+                revision = store.revisions[-1]["revision"]
             if not 0 <= base <= revision < len(store.revisions):
                 raise WorkspaceError("edit_conflict")
             previous, current = store.revisions[base], store.revisions[revision]

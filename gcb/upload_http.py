@@ -2,6 +2,7 @@
 
 import hmac
 import json
+from functools import partial
 import re
 import tempfile
 from pathlib import Path
@@ -38,11 +39,11 @@ async def serve(store, scope, receive, send):
         task, signature, route = match.groups()
         if not hmac.compare_digest(store.ticket(task), signature):
             raise WorkspaceError("upload_missing")
-        status = await work(store.status, task, 0, 128)
         if req.method == "GET":
             if route == "status":
-                return JSONResponse(status)
+                return JSONResponse(await work(partial(store.status, task, web=True)))
             if route in ("", "upload.js", "sha256.js", "upload.css"):
+                await work(store.check_task, task)
                 mime = "text/javascript" if route.endswith(".js") else "text/css" if route else "text/html"
                 return Response((UI / (route or "index.html")).read_bytes(), media_type=mime)
         if req.headers.getlist("origin") not in ([], [store.origin]):
@@ -58,6 +59,7 @@ async def serve(store, scope, receive, send):
         if length > (65536 if route == "manifest" else cap.CHUNK):
             return Response(status_code=413)
         if route == "manifest":
+            await work(store.check_task, task)
             data = bytearray()
             async for block in req.stream():
                 if len(data) + len(block) > length:
@@ -75,15 +77,15 @@ async def serve(store, scope, receive, send):
             def preflight():
                 with store.lock, store.db() as db:
                     store.check_chunk(db, task, int(idx), int(offset), length)
-                    cap.room(store.root, length)
 
             # One transient chunk per controller. The worker slot stays available.
-            if getattr(store, "receiving", False):
+            if store.receiving:
                 return Response(status_code=429, headers={"Retry-After": "1"})
             store.receiving = True
             try:
                 await work(preflight)
-                with cap.reserve(store.root, length), tempfile.TemporaryFile(dir=store.root) as out:
+                with (cap.reserve(store.root, length, minimum_free=cap.RESERVE + length),
+                      tempfile.TemporaryFile(dir=store.root) as out):
                     size = 0
                     async for block in req.stream():
                         size += len(block)
@@ -102,7 +104,7 @@ async def serve(store, scope, receive, send):
         code = {"upload_missing": 404, "upload_conflict": 409, "storage_low": 507, "edit_limit": 413}.get(
             exc.code, 422
         )
-        response = JSONResponse({"error": str(exc)}, status_code=code)
+        response = JSONResponse({"code": exc.code, "error": str(exc)}, status_code=code)
     except (ValueError, TypeError, ClientDisconnect):
         response = Response(status_code=400)
     except TimeoutError:

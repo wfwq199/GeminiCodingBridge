@@ -18,6 +18,59 @@ from gcb.config import DeliveryPolicy
 from gcb.errors import WorkspaceError
 
 
+class PrivateDownloadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_provider_unavailable_is_not_a_new_login_challenge(self):
+        import time
+        from gcb.auth import IntrospectionVerifier
+        from gcb.delivery_tools import download
+
+        settings = SimpleNamespace(introspection_url="https://auth.example.test/token",
+                                   introspection_client_id="test", allowed_subject="fixture",
+                                   allowed_client_ids=("test",), issuer_url="https://auth.example.test",
+                                   resource_url="https://bridge.example.test/mcp")
+        active = dict(active=True, iss=settings.issuer_url, sub=settings.allowed_subject, client_id="test",
+                      token_type="Bearer", scope="workspace:read", aud=settings.resource_url, exp=int(time.time())+300)
+        store = Mock(policy=SimpleNamespace(access_mode="owner_oauth"))
+        store.open_download.return_value = None
+
+        def respond(request):
+            if status == 0:
+                raise httpx.ReadTimeout("fixture")
+            return httpx.Response(status, stream=httpx.ByteStream(json.dumps(body).encode()))
+
+        verifier = IntrospectionVerifier(settings, "fixture", transport=httpx.MockTransport(respond))
+        self.addAsyncCleanup(verifier.http.aclose)
+
+        async def app(scope, receive, send):
+            await download(store, verifier, scope, receive, send)
+
+        headers = {"authorization": "Bearer fixture-value"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://bridge.example.test") as client:
+            for status, body, expected in (
+                (200, {"active": False}, 401), (200, active | {"sub": "other"}, 401),
+                (200, active | {"scope": "unrelated"}, 401), (200, active | {"exp": 1}, 401),
+                (503, {}, 503), (0, {}, 503), (200, {}, 503),
+            ):
+                with self.subTest(status=status, expected=expected):
+                    result = await client.get("/files/example", headers=headers)
+                    self.assertEqual(result.status_code, expected)
+                    self.assertEqual("www-authenticate" in result.headers, expected == 401)
+                    self.assertEqual(result.content, b"")
+                    if expected == 503:
+                        self.assertIsNone(await verifier.verify_token("fixture-value"))
+            status, body = 200, active
+            verifier.slots.total_tokens = 1
+            verifier.slots.acquire_on_behalf_of_nowait("in-flight request")
+            try:
+                self.assertEqual((await client.head("/files/example", headers=headers)).status_code, 503)
+            finally:
+                verifier.slots.release_on_behalf_of("in-flight request")
+            self.assertEqual((await client.get("/files/example")).status_code, 401)
+            store.open_download.assert_not_called()
+            self.assertEqual((await client.get("/files/example", headers=headers)).status_code, 404)
+            store.open_download.assert_called_once_with("example")
+
+
 class DeliveryPreflightTests(unittest.TestCase):
     def test_preview_validation_follows_idempotency_but_precedes_storage(self):
         from contextlib import nullcontext
@@ -122,7 +175,8 @@ class DeliveryTests(unittest.TestCase):
         lock.write_bytes(b"offline fixture")
         with patch.multiple(command_results, SUPPLY_ID=supply, PROCESSING_LOCK=lock):
             self.results = command_results.CommandResults(self.projects, base/"runs")
-        self.runs = SimpleNamespace(owner="owner", results=self.results)
+        self.runs = SimpleNamespace(owner="owner", results=self.results,
+                                    receipt=lambda rid, project: self.results.manifest(project, rid, self.runs.owner)["receipt"])
         self.policy = DeliveryPolicy(base/"delivery", link_days=1, retention_days=3)
         self.now = 1000
         self.start = lambda: Deliveries(self.policy, "https://example.test/mcp", self.projects, self.runs,
@@ -136,10 +190,11 @@ class DeliveryTests(unittest.TestCase):
         with zipfile.ZipFile(self.artifact, "w") as z:
             z.writestr(self.member, bytes(range(256)))
         self.meta = output/"manifest.json"
-        self.meta.write_text(json.dumps(dict(project="sample", run_id=self.run_id, revision=0, owner="owner",
-            snapshot_sha256=self.projects.export("sample", 0)[1]["snapshot_sha256"], supply_id=self.results.supply,
-            artifact_sha256=hashlib.sha256(self.artifact.read_bytes()).hexdigest(), artifact_bytes=self.artifact.stat().st_size,
-            state="succeeded", source_changes=0, receipt={"action": "run_command"})))
+        receipt = dict(action="run_command", state="succeeded", source_changes=0, revision=0,
+                       snapshot_sha256=self.projects.export("sample", 0)[1]["snapshot_sha256"])
+        self.meta.write_text(json.dumps(dict(project="sample", run_id=self.run_id, owner="owner",
+            supply_id=self.results.supply, artifact_sha256=hashlib.sha256(self.artifact.read_bytes()).hexdigest(),
+            artifact_bytes=self.artifact.stat().st_size, receipt=receipt, **receipt)))
 
     def token(self, record, index=0):
         return record["objects"][index]["url"].rsplit("/", 1)[1]
@@ -155,6 +210,80 @@ class DeliveryTests(unittest.TestCase):
         self.policy = replace(self.policy, preview_domain="preview.test")
         self.store = self.start()
         return self.store.publish("sample", 0, ["build_zip"], self.run_id)
+
+    def test_run_receipt_previews_only_the_first_changes_and_leaves_sources_staged(self):
+        from gcb.projects import revision_digest
+
+        with self.projects.store("sample") as store:
+            snapshot = revision_digest(store.revisions[0])
+        target = dict(reuse_cache=False)
+        row = dict(project="sample", run_id="b"*32, revision=0, owner="owner", snapshot_sha256=snapshot,
+                   target=target, action="run_command")
+
+        def capture(*args, exchange, **kwargs):
+            with zipfile.ZipFile(exchange / "sources.zip", "w") as z:
+                for index in range(7):
+                    z.writestr(f"f{index}.py", b"pass")
+            return dict(state="succeeded", capture_state="captured", artifact_state="not_requested")
+
+        job = Mock()
+        job.run.side_effect = capture
+        receipt = self.results.execute(job, row, {}, "", None, target)
+        job.run.assert_called_once()
+        self.assertEqual(self.projects.revision("sample"), 0)
+        self.assertEqual(receipt["source_changes"], 7)
+        changes = self.results.review("sample", row["run_id"], None, 0, owner="owner")["changes"]
+        self.assertEqual(receipt["source_change_preview"], changes[:4])
+        self.assertEqual(len(changes), 7)
+
+    def test_review_is_bound_to_run_and_project_without_switching(self):
+        from gcb.project_tree import project_zip
+        from gcb.project_tools import register
+
+        raw = project_zip({"main.py": b"pass"})
+        (self.meta.parent / "sources.zip").write_bytes(raw)
+        meta = json.loads(self.meta.read_bytes())
+        meta.update(source_zip_sha256=hashlib.sha256(raw).hexdigest(), source_changes=1)
+        self.meta.write_text(json.dumps(meta))
+        self.projects.create("second")
+        tools = {}
+        def tool(fn, **kwargs):
+            tools[fn.__name__] = fn
+            return fn
+        register(tool, self.projects, self.runs)
+        review = tools["review_run_changes"]
+        apply = tools["apply_run_changes"]
+        with (patch.object(self.projects, "_open_store", wraps=self.projects._open_store) as opened,
+              patch("gcb.project_tree.TreeStore.read_revision", side_effect=AssertionError("duplicate read"))):
+            result = review("sample", self.run_id)
+            self.assertEqual(result["changes"], [{"path": "main.py", "change": "added"}])
+            opened.assert_called_once_with("sample")
+        self.assertEqual(self.projects.selected(), "second")
+        with self.assertRaises(WorkspaceError) as denied:
+            self.store.publish("sample", 0, ["source_zip"])
+        self.assertEqual(denied.exception.code, "project_selection")
+        with self.assertRaises(WorkspaceError):
+            review("second", self.run_id)
+        self.runs.owner = "other"
+        for fn, args in ((review, ()), (apply, (0,))):
+            with self.assertRaises(WorkspaceError) as err:
+                fn("sample", self.run_id, *args)
+            self.assertEqual(err.exception.code, "run_missing")
+        self.runs.owner = "owner"
+        self.meta.write_text(json.dumps(meta | dict(snapshot_sha256="f"*64)))
+        for fn, args in ((review, ()), (apply, (0,))):
+            with self.assertRaises(WorkspaceError):
+                fn("sample", self.run_id, *args)
+        self.meta.write_text(json.dumps(meta))
+        with patch.object(self.projects, "_open_store", wraps=self.projects._open_store) as opened:
+            self.assertEqual(apply("sample", self.run_id, 0)["revision"], 1)
+            opened.assert_called_once_with("sample")
+        self.assertEqual(self.projects.selected(), "second")
+        self.assertEqual(self.projects.revision("second"), 0)
+        self.assertEqual(review("sample", self.run_id), result)
+        with self.assertRaises(WorkspaceError) as stale:
+            apply("sample", self.run_id, 0)
+        self.assertEqual(stale.exception.code, "edit_conflict")
 
     def test_preview_expiry_session_host_and_reissue(self):
         from gcb.previews import serve
@@ -312,6 +441,20 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.store.listing("sample")["deliveries"], [])
         self.assertIsNone(self.read(self.token(record)))
 
+    def test_current_access_deadline_does_not_shorten_a_signed_link(self):
+        record = self.store.publish("sample", 0, ["source_zip"])
+        args = ("sample", record["delivery_id"])
+        self.now = record["retain_until"] - 10
+        late = self.store.get(*args, issue=True)
+        self.assertEqual(late["access_until"], record["retain_until"])
+        self.assertGreater(late["objects"][0]["link_expires_at"], late["access_until"])
+        self.assertNotIn("access_until", self.store.get(*args))
+        self.store.manage(*args, "keep")
+        self.now += 20
+        self.assertIsNotNone(self.read(self.token(late)))
+        kept = self.store.get(*args, issue=True)
+        self.assertEqual(kept["access_until"], kept["objects"][0]["link_expires_at"])
+
     def test_link_expiry_retention_and_revocation_are_independent(self):
         record = self.store.publish("sample", 0, ["build_file"], self.run_id, self.member)
         args = ("sample", record["delivery_id"])
@@ -414,19 +557,99 @@ class DeliveryTests(unittest.TestCase):
             self.assertTrue(stream.read())
         self.assertIsNone(self.read(token))
 
+    def command_fault(self, fault):
+        from contextlib import closing
+        from gcb.project_runs import ProjectRuns
+
+        state = self.policy.root.parent / "state"
+        state.mkdir(mode=0o700)
+        settings = SimpleNamespace(issuer_url="fixture", allowed_subject="demo", allowed_client_ids=["client"])
+
+        def capture(*_, exchange, **kwargs):
+            with zipfile.ZipFile(exchange / "sources.zip", "w"):
+                pass
+            with zipfile.ZipFile(exchange / "artifact.zip", "w") as z:
+                z.writestr("answer.bin", b"data")
+            return dict(state="succeeded", exit_code=0, capture_state="captured", artifact_state="captured")
+
+        job = Mock(development=False)
+        job.run.side_effect = capture
+        def controller():
+            self.runs = ProjectRuns(None, Mock(), settings, state=state, projects=self.projects,
+                                    job=job, results=self.results)
+            self.store = self.start()
+            return closing(self.runs)
+
+        def start(key="build"):
+            target = dict(argv=["dummy"], cwd=".", artifact_dir="out", reuse_cache=True, timeout_s=10)
+            return self.runs.start("run_command", 0, "", key, project="sample", target=target)
+
+        def publish(proof):
+            return self.store.publish("sample", 0, ["build_zip"], run_id, test_run_id=proof)
+
+        with controller() as runs:
+            replace = Path.replace
+            def fail_save(path, dest):
+                if dest == state / "history.json" and job.run.called and fault == "history":
+                    raise OSError("final history failed")
+                return replace(path, dest)
+
+            with (patch.object(Path, "replace", fail_save),
+                  patch.object(job, "clear", side_effect=OSError("slots") if fault == "clear" else None)):
+                run_id = start()["run_id"]
+                self.assertTrue(runs.finished.wait(6))
+            receipt = runs.get_run(run_id, "sample")
+            self.assertEqual(start(), receipt)
+            self.assertEqual(receipt["exit_code"], 0)
+            self.assertTrue(runs.closed)
+            with self.assertRaises(WorkspaceError) as rejected:
+                start("other")
+            self.assertEqual(rejected.exception.code, "run_unavailable")
+            disk = json.loads((state / "history.json").read_bytes())[-1]
+            if fault == "history":
+                self.assertEqual(disk["state"], "starting")
+                self.assertEqual(receipt["state"], "error")
+                self.assertEqual(receipt["execution_state"], "succeeded")
+                self.assertEqual(receipt["error"], "run_history_unavailable")
+                self.assertIn("run_id", receipt["next"])
+                for proof in (None, run_id):
+                    with self.assertRaises(WorkspaceError) as err:
+                        publish(proof)
+                    self.assertEqual(err.exception.code, "run_history_unavailable")
+                self.assertFalse(self.store.listing("sample")["deliveries"])
+            else:
+                self.assertEqual(disk["state"], "succeeded")
+                self.assertEqual(receipt["state"], "succeeded")
+                self.assertIn("disabled", receipt["cleanup_warning"])
+                for proof in (None, run_id):
+                    self.assertIn("delivery_id", publish(proof))
+        with controller():
+            recovered = start()
+            self.assertEqual((recovered["run_id"], recovered["state"]), (run_id, "succeeded"))
+            self.assertNotIn("cleanup_warning", recovered)
+            for proof in (None, run_id):
+                self.assertIn("delivery_id", publish(proof))
+            job.run.assert_called_once()
+
+    def test_slot_cleanup_failure_keeps_the_verified_build(self):
+        self.command_fault("clear")
+
+    def test_final_history_failure_holds_both_build_proofs_until_recovery(self):
+        self.command_fault("history")
+
     def test_command_test_receipt_requires_unchanged_sources(self):
         run_id = "b" * 32
         receipt = dict(action="run_command", state="succeeded", revision=0,
                        snapshot_sha256=self.projects.export("sample", 0)[1]["snapshot_sha256"])
         for changes in ({"source_changes": 1}, {}, {"source_changes": None}):
             with self.subTest(changes=changes):
-                self.runs.get_run = lambda *_: receipt | changes
+                self.runs.receipt = lambda *_: receipt | changes
                 with self.assertRaises(WorkspaceError) as raised:
                     self.store.publish("sample", 0, ["source_zip"], test_run_id=run_id)
                 self.assertEqual(raised.exception.code, "task_drift")
-        self.runs.get_run = lambda *_: receipt | {"source_changes": 0}
+        self.runs.receipt = lambda *_: receipt | {"source_changes": 0}
         self.assertEqual(self.store.publish("sample", 0, ["source_zip"], test_run_id=run_id)["test_run_id"], run_id)
-        self.runs.get_run = lambda *_: receipt | {"action": "test_project"}
+        self.runs.receipt = lambda *_: receipt | {"action": "test_project"}
         self.assertEqual(self.store.publish("sample", 0, ["source_zip"], test_run_id=run_id)["test_run_id"], run_id)
 
     def test_sqlite_failure_cleans_only_unregistered_publication(self):

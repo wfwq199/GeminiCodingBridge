@@ -43,8 +43,15 @@ def main():
                 # The controller and transfer helper load these limits once, at import.
                 try:
                     from . import capacity
+                    from .project_tree import LIMITS
                 except ValueError:
                     parser.exit(2, "GCB: check capacity flags and positive integer limits.\n")
+                uploads = settings.delivery is not None and capacity.ENABLED
+                print(f"{settings.tool_profile} capacity={'extended' if capacity.ENABLED else 'legacy'} "
+                      f"entries={LIMITS.max_files} text_bytes={LIMITS.max_bytes} file_bytes={capacity.FILE} "
+                      f"revisions={LIMITS.max_revisions} delivery={settings.delivery.access_mode if settings.delivery else 'off'} "
+                      f"preview={'on' if settings.delivery and settings.delivery.preview_domain else 'off'} "
+                      f"uploads={'on' if uploads else 'off'} chunk_bytes={capacity.CHUNK if uploads else 0}")
             return
         secret = _secret(settings)
         if not secret:

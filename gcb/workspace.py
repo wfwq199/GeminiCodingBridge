@@ -15,7 +15,7 @@ if sys.platform == "linux":
     from . import linuxfs as fs
 else:
     from . import winfs as fs
-from .errors import MESSAGES, WorkspaceError
+from .errors import WorkspaceError
 
 MAX_FILE_BYTES = 256 * 1024
 PROJECT_FILE_BYTES = capacity.FILE
@@ -112,6 +112,38 @@ def clip_utf8(text, limit):
     if len(data) <= limit:
         return text, False
     return data[:limit].decode("utf-8", errors="ignore"), True
+
+
+def read_text(path, text, start_line, max_lines, start_char=0):
+    lines = text.splitlines(keepends=True)
+    if start_char and (start_line > len(lines) or start_char >= len(lines[start_line - 1])):
+        raise WorkspaceError("invalid_arguments", hint="start_char")
+    selected = []
+    remaining = MAX_OUTPUT_BYTES
+    for line in lines[start_line - 1:start_line - 1 + max_lines]:
+        if not selected:
+            line = line[start_char:]
+        fragment, clipped = clip_utf8(line, remaining)
+        if clipped and selected:
+            break
+        if clipped:
+            return {"path": path, "start_line": start_line, "content": fragment,
+                    "next_line": start_line + 1 if start_line < len(lines) else None,
+                    "line_byte_limit_reached": True, "truncated": True}
+        selected.append(fragment)
+        remaining -= len(fragment.encode("utf-8"))
+    next_line = start_line + len(selected)
+    has_more = next_line <= len(lines)
+    return {"path": path, "start_line": start_line, "next_line": next_line if has_more else None,
+            "line_byte_limit_reached": False, "content": "".join(selected), "truncated": has_more}
+
+
+def search_hit(path, number, line, column):
+    offset = max(0, column - 30)
+    snippet, clipped = clip_utf8(line[offset:], 240)
+    size = len(path.encode("utf-8")) + len(snippet.encode("utf-8")) + 120
+    return {"path": path, "line": number, "column": column + 1,
+            "snippet": snippet, "snippet_clipped": bool(offset or clipped)}, size
 
 
 @dataclass
@@ -323,24 +355,7 @@ class Workspace:
 
     def read_file(self, path, start_line, max_lines):
         parts = parse_path(path, file=True, project=self.project)
-        lines = safe_text(self.published_raw(parts)).splitlines(keepends=True)
-        selected = []
-        remaining = MAX_OUTPUT_BYTES
-        long_line_clipped = False
-        for line in lines[start_line - 1:start_line - 1 + max_lines]:
-            fragment, clipped = clip_utf8(line, remaining)
-            if clipped and selected:
-                break
-            selected.append(fragment)
-            remaining -= len(fragment.encode("utf-8"))
-            if clipped:
-                long_line_clipped = True
-                break
-        next_line = start_line + len(selected)
-        has_more = next_line <= len(lines)
-        return {"path": "/".join(parts), "start_line": start_line, "next_line": next_line if has_more else None,
-                "line_byte_limit_reached": long_line_clipped, "content": "".join(selected),
-                "truncated": long_line_clipped or has_more}
+        return read_text("/".join(parts), safe_text(self.published_raw(parts)), start_line, max_lines)
 
     def search_code(self, query, path, limit):
         parts = parse_path(path, allow_root=True)
@@ -362,14 +377,11 @@ class Workspace:
                 column = line.find(query)
                 if column < 0:
                     continue
-                after = max(0, column - 30)
-                snippet, clipped = clip_utf8(line[after:], 240)
-                relative = "/".join(target)
-                remaining -= len(relative.encode("utf-8")) + len(snippet.encode("utf-8")) + 120
+                hit, size = search_hit("/".join(target), number, line, column)
+                remaining -= size
                 if remaining < 0:
                     return {"matches": matches, "truncated": True}
-                matches.append({"path": relative, "line": number, "column": column + 1,
-                                "snippet": snippet, "snippet_clipped": bool(after or clipped)})
+                matches.append(hit)
                 if len(matches) == limit:
                     budget.truncated = True
                     return {"matches": matches, "truncated": True}

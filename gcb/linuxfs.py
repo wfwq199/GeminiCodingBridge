@@ -102,17 +102,31 @@ def read_bytes(fd, size):
         return stream.read(size)
 
 
-def write_new_child(parent, parent_name, name, data, *, publish_as=None):
+def write_new_child(parent, parent_name, name, data):
     fd = _open_at(parent, component(name), os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode=0o600)
     with os.fdopen(fd, "wb") as stream:
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
-    if publish_as is not None:
-        # RENAME_NOREPLACE makes the complete, fsynced record the single commit point.
-        if _rename(parent, os.fsencode(name), parent, os.fsencode(component(publish_as)), 1):
-            code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code))
+    os.fsync(parent)
+
+
+def prepare_record(parent, name, data):
+    # On ext4, only a complete record becomes visible. Sync it before the
+    # first generation directory entry can exist.
+    fd = _open_at(parent, ".", os.O_TMPFILE | os.O_WRONLY, mode=0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(fd)
+        os.link(f"/proc/self/fd/{fd}", component(name), dst_dir_fd=parent, follow_symlinks=True)
+    os.fsync(parent)
+
+
+def publish_record(parent, name, target):
+    if _rename(parent, os.fsencode(component(name)), parent, os.fsencode(component(target)), 1):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
     os.fsync(parent)
 
 
@@ -142,13 +156,15 @@ def clear_worker_inputs(root):
 def discard_unpublished(parent, generation, pending):
     """Discard only a known failed write, without following links or crossing mounts."""
     try:
-        os.unlink(component(pending), dir_fd=parent)
-    except FileNotFoundError:
-        pass
-    try:
         with open_child(parent, None, generation, True) as (fd, _, _):
             _empty_directory(fd)
         os.rmdir(generation, dir_fd=parent)
     except FileNotFoundError:
         pass
+    # Keep the ownership evidence until the entire tree is durably gone.
+    os.fsync(parent)
+    try:
+        os.unlink(component(pending), dir_fd=parent)
+    except FileNotFoundError:
+        return
     os.fsync(parent)

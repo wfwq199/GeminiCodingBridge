@@ -88,6 +88,24 @@ class ProjectPaths(unittest.TestCase):
                            dict(op="replace", path="lib/a.py", old="1", content="2")])
         self.assertEqual(tree, {"lib": None, "lib/a.py": b"2", "lib/b.py": b"1"})
 
+    def test_write_creates_missing_parents_but_mkdir_is_strict(self):
+        from dataclasses import replace
+        from gcb.project_tree import LIMITS
+
+        tree = {}
+        write = dict(op="write", path="src/nested/main.py", content="pass")
+        apply_edits(tree, [write, dict(write, path="src/nested/other.py")])
+        self.assertEqual(tree, {"src": None, "src/nested": None, "src/nested/main.py": b"pass",
+                                "src/nested/other.py": b"pass"})
+        for op in (dict(op="mkdir", path="src"), dict(write, path="SRC/nested/main.py"),
+                   dict(write, path="src/nested/main.py/sub.py"), dict(write, path="src/../bad.py")):
+            with self.subTest(op=op), self.assertRaises(WorkspaceError):
+                apply_edits(tree.copy(), [op])
+        with patch("gcb.project_tree.LIMITS", replace(LIMITS, max_files=2)):
+            with self.assertRaises(WorkspaceError) as err:
+                apply_edits({}, [write])
+            self.assertEqual(err.exception.code, "edit_limit")
+
     def test_base_text_checked_before_storage_and_changed_text_checked_again(self):
         denied = {"config.py": b"password='fixture-only'"}
         with patch.object(TreeStore, "_create_root") as create:
@@ -214,12 +232,19 @@ class UploadRecovery(unittest.TestCase):
     def test_unknown_head_does_not_prune(self):
         store = Mock(revisions=[{"revision": 0}])
         store._check_head.side_effect = WorkspaceError("task_storage")
-        pin = Mock()
-        directory = Mock()
-        directory.iterdir.return_value = [pin]
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        uploads = Uploads.__new__(Uploads)
+        uploads.objects = root / "objects"
+        uploads.objects.mkdir()
+        directory = root / "blobs"
+        directory.mkdir()
+        pin = directory / hashlib.sha256(b"keep").hexdigest()
+        (uploads.objects / pin.name).write_bytes(b"keep")
+        pin.hardlink_to(uploads.objects / pin.name)
         with self.assertRaises(WorkspaceError):
-            Uploads.prune_pins(directory, store)
-        pin.unlink.assert_not_called()
+            uploads.prune_pins(directory, store)
+        store._check_head.assert_called_once()
+        self.assertTrue(pin.samefile(uploads.objects / pin.name))
 
     def test_exact_marker_replays_without_staging_or_admission(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -250,8 +275,9 @@ class UploadRecovery(unittest.TestCase):
         view = Mock()
         view.published_raw.return_value = b"pass"
         store = Mock(revisions=[{}, record, {"files": {}}])
+        store.workspace.root = root / "demo" / "history"
         store.view.return_value = nullcontext(view)
-        projects.store = Mock(return_value=nullcontext(store))
+        projects.upload_history = Mock(return_value=nullcontext(store))
         (uploads.root / task).mkdir()
         raw = archive.getvalue()
         (uploads.root / task / "0").write_bytes(raw)
@@ -267,6 +293,7 @@ class UploadRecovery(unittest.TestCase):
             store.view.assert_called_once_with(record)
             view.published_raw.assert_called_once_with(("main.py",))
         self.assertEqual((result["revision"], result["managed_files"], result["attachments"]), (1, 1, 1))
+        self.assertFalse((uploads.root / task).exists())
         self.assertEqual(result, uploads.apply(task, "unpack", {}))
         with self.assertRaises(WorkspaceError) as err:
             uploads.apply(task, "raw", {})
@@ -337,6 +364,20 @@ class WorkerInputs(unittest.TestCase):
         self.assertTrue(runs.finished.is_set())
         self.assertEqual(list(self.inputs.iterdir()), [])
         runs.job.clear.assert_called_once()
+
+    def test_failed_stop_never_clears_a_potentially_live_slot(self):
+        runs = self.runner()
+        runs.job.run.side_effect = OSError("worker")
+        runs.job.stop.side_effect = RuntimeError("not stopped")
+        row = dict(project="demo", action="run_program", run_id="a" * 32)
+        with self.assertLogs(level="ERROR"):
+            runs.execute(row, {}, "", None, self.assets)
+        self.assertEqual(row["error"], "worker_cleanup_failed")
+        self.assertTrue(runs.closed)
+        self.assertTrue(runs.finished.is_set())
+        runs.save.assert_called_once()
+        runs.job.clear.assert_not_called()
+        self.assertTrue((self.inputs / "images/bg.png").is_file())
 
     def test_first_receipt_uses_snapshot_then_replay_checks_live_revision(self):
         runs = self.runner()

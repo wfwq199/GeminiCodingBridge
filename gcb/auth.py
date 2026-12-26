@@ -20,6 +20,10 @@ WARNING_INTERVAL_SECONDS = 60
 logger = logging.getLogger(__name__)
 
 
+class IntrospectionUnavailable(Exception):
+    """The provider could not verify this request. No authorization was granted."""
+
+
 class IntrospectionVerifier:
     def __init__(self, settings, secret, *, transport=None):
         if not isinstance(secret, str) or not secret.strip() or len(secret) > 4096:
@@ -34,13 +38,21 @@ class IntrospectionVerifier:
         self._next_saturation_warning = 0.0
         self._next_provider_warning = 0.0
 
-    def _warn_provider_failure(self):
+    def _provider_failure(self):
         now = time.monotonic()
         if now >= self._next_provider_warning:
             self._next_provider_warning = now + WARNING_INTERVAL_SECONDS
             logger.warning("OAuth token introspection failed")
+        return IntrospectionUnavailable()
 
     async def verify_token(self, token):
+        # The MCP verifier interface accepts an access token or None.
+        try:
+            return await self.introspect(token)
+        except IntrospectionUnavailable:
+            return None
+
+    async def introspect(self, token):
         if len(token) > MAX_TOKEN_BYTES or not TOKEN.fullmatch(token):
             return None
         try:
@@ -50,7 +62,7 @@ class IntrospectionVerifier:
             if now >= self._next_saturation_warning:
                 self._next_saturation_warning = now + WARNING_INTERVAL_SECONDS
                 logger.warning("OAuth token introspection capacity exhausted")
-            return None
+            raise IntrospectionUnavailable from None
         try:
             with anyio.fail_after(4):
                 async with self.http.stream(
@@ -60,24 +72,23 @@ class IntrospectionVerifier:
                 ) as response:
                     if (response.status_code != 200 or response.headers.get("content-encoding", "identity").lower()
                             != "identity"):
-                        self._warn_provider_failure()
-                        return None
+                        raise self._provider_failure()
                     buffer = bytearray()
                     async for chunk in response.aiter_raw(chunk_size=4096):
                         if len(buffer) + len(chunk) > MAX_RESPONSE_BYTES:
-                            self._warn_provider_failure()
-                            return None
+                            raise self._provider_failure()
                         buffer.extend(chunk)
             result = json.loads(buffer)
             return self.check_claims(token, result)
         except (httpx.HTTPError, httpx.StreamError, TimeoutError, ValueError, RecursionError):
-            self._warn_provider_failure()
-            return None
+            raise self._provider_failure() from None
         finally:
             self.slots.release()
 
     def check_claims(self, token, claims):
-        if not isinstance(claims, dict) or claims.get("active") is not True:
+        if not isinstance(claims, dict) or type(claims.get("active")) is not bool:
+            raise self._provider_failure()
+        if not claims["active"]:
             return None
         expected = self.settings
         client_id = claims.get("client_id", claims.get("azp"))

@@ -232,68 +232,137 @@ class TaskStore:
         return records.headers if self.schema == 2 else records
 
     def _append_record(self, records, item, raw):
-        sha256 = digest(raw)
         if self.schema == 2:
-            records.append(item, sha256)
+            records.append(item, digest(raw))
         else:
             records.append(item)
-        return sha256
+
+    @classmethod
+    def decode_record(cls, raw, *, parse_asset):
+        """Check the persisted record format independently of its place in a journal."""
+        try:
+            item = json.loads(raw)
+            index, files = item["revision"], item["files"]
+            if type(index) is not int or index < 0 or not isinstance(files, dict):
+                raise WorkspaceError("task_drift")
+            extra = {"attachments"} if cls.schema == 2 and "attachments" in item else set()
+            if "upload_id" in item and cls.schema == 2:
+                if not re.fullmatch("[0-9a-f]{32}", item["upload_id"]):
+                    raise WorkspaceError("task_drift")
+                extra.add("upload_id")
+            if "attachments" in extra:
+                from .attachments import validate_layout
+                validate_layout(files, item["attachments"], parse_path=parse_asset)
+            operation = item["operation"]
+            if (item.keys() != RECORD_FIELDS | extra or encode_record(item) != raw
+                    or type(item["schema"]) is not int or item["schema"] != cls.schema
+                    or not GENERATION.fullmatch(item["generation"])
+                    or operation not in cls.operations or (operation == "task_init") != (index == 0)
+                    or any(not isinstance(value, str) or not SHA256.fullmatch(value)
+                           for value in files.values() if cls.schema == 1 or value is not None)):
+                raise WorkspaceError("task_drift")
+            target = item["target"]
+            if operation == "rollback_changes":
+                if type(target) is not int or not 0 <= target < index:
+                    raise WorkspaceError("task_drift")
+            elif target is not None:
+                raise WorkspaceError("task_drift")
+        except (ValueError, TypeError, KeyError, RecursionError):
+            raise WorkspaceError("task_drift") from None
+        return item
+
+    def _read_record(self, filename, records, *, parse_asset):
+        raw = self.workspace.raw((filename,), limit=MAX_RECORD_BYTES)
+        item = self.decode_record(raw, parse_asset=parse_asset)
+        index, files = item["revision"], item["files"]
+        if index > len(records) or index > self.limits.max_revisions or item["base"] != self.base_id:
+            raise WorkspaceError("task_drift")
+        if index == 0:
+            previous = None
+            if files != self.base_hashes:
+                raise WorkspaceError("task_drift")
+        elif self.schema == 2:
+            previous = records.headers[index - 1]["sha256"]
+        else:
+            previous = digest(encode_record(records[index - 1]))
+        if item["previous"] != previous:
+            raise WorkspaceError("task_drift")
+        if item["operation"] == "rollback_changes":
+            restored = records[item["target"]]
+            if files != restored["files"] or item.get("attachments") != restored.get("attachments"):
+                raise WorkspaceError("task_drift")
+        if self.schema != 2 or not records.same_file_layout(files):
+            self._validate_paths(files)
+        return item, raw
 
     def _load_journal(self):
         journals, generations, _ = self._layout()
         if self.schema == 2:
-            from .attachments import raw_path, validate_layout
+            from .attachments import raw_path
             # Names recur across revisions. Never reuse checks across store opens.
             parse_asset = lru_cache(maxsize=capacity.ENTRIES)(raw_path)
             records = _ProjectJournal(self.workspace)
         else:
             records = []
+            parse_asset = None
         used_generations = set()
-        previous = None
         for index, filename in enumerate(sorted(journals)):
-            raw = self.workspace.raw((filename,), limit=MAX_RECORD_BYTES)
-            try:
-                item = json.loads(raw)
-                generation = item["generation"]
-                operation = item["operation"]
-                target = item["target"]
-                files = item["files"]
-                if not isinstance(files, dict):
-                    raise WorkspaceError("task_drift")
-                extra = {"attachments"} if self.schema == 2 and "attachments" in item else set()
-                if "upload_id" in item and self.schema == 2:
-                    if not re.fullmatch("[0-9a-f]{32}", item["upload_id"]):
-                        raise WorkspaceError("task_drift")
-                    extra.add("upload_id")
-                if "attachments" in extra:
-                    validate_layout(files, item["attachments"], parse_path=parse_asset)
-                if (item.keys() != RECORD_FIELDS | extra or encode_record(item) != raw
-                        or type(item["schema"]) is not int or item["schema"] != self.schema
-                        or type(item["revision"]) is not int or item["revision"] != index
-                        or filename != self._filename(index) or index > self.limits.max_revisions
-                        or item["base"] != self.base_id
-                        or item["previous"] != previous
-                        or generation not in generations or generation in used_generations
-                        or operation not in self.operations or (operation == "task_init") != (index == 0)
-                        or (index == 0 and files != self.base_hashes)
-                        or any(not isinstance(value, str) or not SHA256.fullmatch(value)
-                               for value in files.values() if self.schema == 1 or value is not None)):
-                    raise WorkspaceError("task_drift")
-                if operation == "rollback_changes":
-                    if type(target) is not int or not 0 <= target < index:
-                        raise WorkspaceError("task_drift")
-                    restored = records[target]
-                    if files != restored["files"] or item.get("attachments") != restored.get("attachments"):
-                        raise WorkspaceError("task_drift")
-                elif target is not None:
-                    raise WorkspaceError("task_drift")
-                if self.schema != 2 or not records.same_file_layout(files):
-                    self._validate_paths(files)
-            except (ValueError, TypeError, KeyError, RecursionError, UnicodeError):
-                raise WorkspaceError("task_drift") from None
-            previous = self._append_record(records, item, raw)
+            item, raw = self._read_record(filename, records, parse_asset=parse_asset)
+            generation = item["generation"]
+            if (item["revision"] != index or filename != self._filename(index)
+                    or generation not in generations or generation in used_generations):
+                raise WorkspaceError("task_drift")
+            self._append_record(records, item, raw)
             used_generations.add(generation)
         return records
+
+    @classmethod
+    def check_generation_subset(cls, parent, record):
+        """A crash may leave any subset of the planned files, never new names or hard links."""
+        layout = directory_entries(record["files"], project=cls.schema == 2)
+
+        def check(fd, prefix):
+            for name, attrs in fs.entries(fd):
+                directory = bool(attrs & fs.DIRECTORY)
+                if attrs & fs.UNSAFE_ATTRIBUTES or layout[prefix].get(name) != directory:
+                    raise WorkspaceError("task_drift")
+                if directory:
+                    with fs.open_child(fd, None, name, True) as (child, _, _):
+                        check(child, prefix + (name,))
+
+        with fs.open_child(parent, None, record["generation"], True) as (fd, _, _):
+            check(fd, ())
+
+    def _reclaim_unpublished(self, pending, unused, committed):
+        from .attachments import raw_path
+
+        remaining = len(pending) + len(unused)
+        for name in pending:
+            try:
+                record, _ = self._read_record(name, self.revisions, parse_asset=raw_path)
+                generation = record["generation"]
+                if generation in committed:
+                    continue
+                paired = "p-" + generation[2:]
+                if name != paired:
+                    # Older writers used unrelated names. Verify the whole
+                    # generation before adopting it for interruptible cleanup.
+                    if generation not in unused or paired in pending:
+                        continue
+                    self._read_generation(record)
+                elif generation in unused:
+                    with self.workspace.open_parts((), directory=True) as (parent, _, _):
+                        self.check_generation_subset(parent, record)
+            except (OSError, WorkspaceError):
+                # Never authorize deletion from unreadable or foreign data.
+                continue
+            with self.workspace.open_parts((), directory=True) as (parent, _, _):
+                if name != paired:
+                    fs.publish_record(parent, name, paired)
+                fs.discard_unpublished(parent, generation, paired)
+            remaining -= 1 + (generation in unused)
+            unused.discard(generation)
+        return remaining
 
     def _check_head(self, *, staging=()):
         if self._broken:
@@ -310,7 +379,10 @@ class TaskStore:
             head = self.revisions[-1]
             if self.workspace.raw((self._filename(head["revision"]),), limit=MAX_RECORD_BYTES) != encode_record(head):
                 raise WorkspaceError("task_drift")
-        return len(generations - committed) + len(pending)
+        unused = generations - committed
+        if staging and pending and os.name == "posix":
+            return self._reclaim_unpublished(pending, unused, committed)
+        return len(unused) + len(pending)
 
     @contextmanager
     def view(self, revision):
@@ -360,8 +432,10 @@ class TaskStore:
 
     @staticmethod
     def _require_revision(head, expected):
-        if expected is not None and (type(expected) is not int or expected != head["revision"]):
-            raise WorkspaceError("edit_conflict", hint="revision")
+        if expected is not None and type(expected) is not int:
+            raise WorkspaceError("edit_conflict")
+        if expected is not None and expected != head["revision"]:
+            raise WorkspaceError("edit_conflict", revisions=(expected, head["revision"]))
 
     def current(self, expected=None):
         self._check_head()
@@ -386,13 +460,16 @@ class TaskStore:
             write(root, ())
 
 
-    def commit(self, data, operation, *, target=None, attachments=None, upload_id=None):
+    def commit(self, data, operation, *, target=None, attachments=None, upload_id=None, prepare=None):
         self._validate_bytes(data)
-        generation, pending = "g-" + uuid.uuid4().hex, "p-" + uuid.uuid4().hex
+        token = uuid.uuid4().hex
+        generation, pending = "g-" + token, "p-" + token
         orphan_count = self._check_head(staging=(generation, pending))
         index = len(self.revisions)
-        if index > self.limits.max_revisions or orphan_count >= MAX_ORPHAN_ENTRIES - 1:
+        if index > self.limits.max_revisions:
             raise WorkspaceError("edit_limit")
+        if orphan_count >= MAX_ORPHAN_ENTRIES - 1:
+            raise WorkspaceError("task_storage", hint="unpublished")
         record = {
             "schema": self.schema, "revision": index, "base": self.base_id,
             "previous": digest(encode_record(self.revisions[-1])) if self.revisions else None,
@@ -414,13 +491,20 @@ class TaskStore:
         except OSError:
             raise WorkspaceError("audit_unavailable") from None
 
+        if prepare:
+            prepare()
         try:
             with self.workspace.open_parts((), directory=True) as (parent, name, _):
+                if os.name == "posix":
+                    fs.prepare_record(parent, pending, payload)
                 self._write_generation(parent, name, record["generation"], data)
                 self._read_generation(record)
                 if self.revisions:
                     self.current()
-                fs.write_new_child(parent, name, pending, payload, publish_as=self._filename(index))
+                if os.name == "posix":
+                    fs.publish_record(parent, pending, self._filename(index))
+                else:
+                    fs.write_new_child(parent, name, pending, payload, publish_as=self._filename(index))
         except (OSError, WorkspaceError) as exc:
             # A failed directory sync can leave a published revision. Check the chain first.
             if self._recover_commit(record, pending):
